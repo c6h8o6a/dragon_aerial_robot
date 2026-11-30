@@ -48,7 +48,8 @@ namespace OsqpEigen { class Solver; }
 #include <beetle/beetle_navigation.h>
 #include <aerial_robot_estimation/state_estimation.h>
 #include <aerial_robot_model/utils/math_utils.h>
-
+#include <geometry_msgs/WrenchStamped.h>
+#include <geometry_msgs/Vector3Stamped.h> // 追加
 namespace aerial_robot_control
 {
 
@@ -278,6 +279,14 @@ private:
   double external_formation_mass_;
   Eigen::Vector3d external_formation_cog_offset_;
   Eigen::Matrix3d external_formation_inertia_;
+  ros::Subscriber formation_cog_correction_sub_;
+  ros::Publisher formation_cog_correction_accepted_pub_;
+  ros::Publisher formation_cog_correction_applied_pub_;
+  std::mutex formation_cog_correction_mutex_;
+  Eigen::Vector3d formation_cog_correction_ = Eigen::Vector3d::Zero();
+  uint64_t cog_correction_revision_ = 0;
+  uint64_t cached_cog_correction_revision_ = 0;
+  void formationCogCorrectionCallback(const geometry_msgs::Vector3StampedConstPtr& msg);
 
   // ε-fix: cache formation geometry keyed on the assembled-IDs set.
   // Per-cycle tf::lookupTransform under large tilt produced 10 cm Z drift in

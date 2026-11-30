@@ -141,11 +141,23 @@ void BeetleUnifiedController::initialize(
 
   ROS_INFO("[UnifiedCtrl] Initialized: motor_per_module=%d, gimbal_dof=%d, rotor_coef=%d, gimbal_calc_in_fc=%d",
            motor_num_per_module_, gimbal_dof_, rotor_coef_, gimbal_calc_in_fc_);
+  formation_cog_correction_accepted_pub_ = nh_.advertise<geometry_msgs::Vector3Stamped>(
+        "unified_control/cog_correction_accepted", 1, true);
+
+  formation_cog_correction_applied_pub_ = nh_.advertise<geometry_msgs::Vector3Stamped>(
+        "unified_control/cog_correction_applied", 1, true);
+
+  formation_cog_correction_sub_ = nh_.subscribe("/assembly/cog_correction", 1,
+						&BeetleUnifiedController::formationCogCorrectionCallback,
+						this);
 }
 
 void BeetleUnifiedController::rosParamInit()
 {
   ros::NodeHandle control_nh(nh_, "controller");
+  control_nh.param<double>("formation_cog_correction_x",formation_cog_correction_.x(), 0.0);
+  control_nh.param<double>("formation_cog_correction_y",formation_cog_correction_.y(), 0.0);
+  control_nh.param<double>("formation_cog_correction_z",formation_cog_correction_.z(), 0.0);
   control_nh.param<int>("gimbal_dof", gimbal_dof_, 1);
   control_nh.param<bool>("gimbal_calc_in_fc", gimbal_calc_in_fc_, false);
   control_nh.param<bool>("yaw_in_allocation", yaw_in_allocation_, false);
@@ -508,6 +520,53 @@ std::vector<Eigen::MatrixXd> BeetleUnifiedController::buildRotorMask() const
   return masked_rot_single;
 }
 
+  void BeetleUnifiedController::formationCogCorrectionCallback(const geometry_msgs::Vector3StampedConstPtr& msg)
+{
+    if (navigator_->getNaviState() !=
+        aerial_robot_navigation::ARM_OFF_STATE) {
+        ROS_WARN("CoG correction rejected: not ARM_OFF_STATE");
+        return;
+    }
+
+    const int my_id = navigator_->getMyID();
+
+    const std::string expected_frame =
+        navigator_->getMyName() + "1/root";
+
+    if ((my_id != 1 && my_id != 3) ||
+        msg->header.frame_id != expected_frame) {
+        ROS_WARN("CoG correction rejected: wrong module/frame");
+        return;
+    }
+
+    const Eigen::Vector3d correction(
+        msg->vector.x,
+        msg->vector.y,
+        msg->vector.z);
+
+    if (!correction.allFinite() ||
+        correction.norm() > 0.05) {
+        ROS_WARN("Invalid CoG correction");
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(
+            formation_cog_correction_mutex_);
+
+        if ((formation_cog_correction_ - correction).norm()
+            > 1e-9) {
+            formation_cog_correction_ = correction;
+            ++cog_correction_revision_;
+        }
+    }
+
+    geometry_msgs::Vector3Stamped accepted = *msg;
+    accepted.header.stamp = ros::Time::now();
+
+    formation_cog_correction_accepted_pub_.publish(accepted);
+}
+  
 bool BeetleUnifiedController::updateFormationGeometry()
 {
   if (use_external_formation_model_) {
@@ -536,9 +595,32 @@ bool BeetleUnifiedController::updateFormationGeometry()
     std::lock_guard<std::mutex> lock(module_model_mutex_);
     model_revision = module_model_revision_;
   }
-  bool ids_changed = assembled_ids != cached_assembled_ids_;
-  if (!ids_changed && formation_mass_ > 0.0 &&
-      model_revision == cached_module_model_revision_) return true;
+  // bool ids_changed = assembled_ids != cached_assembled_ids_;
+  // if (!ids_changed && formation_mass_ > 0.0 &&
+  //     model_revision == cached_module_model_revision_) return true;
+  Eigen::Vector3d correction = Eigen::Vector3d::Zero();
+  uint64_t correction_revision = 0;
+{
+    std::lock_guard<std::mutex> lock(
+        formation_cog_correction_mutex_);
+
+    correction_revision = cog_correction_revision_;
+
+    std::vector<int> sorted_ids = assembled_ids;
+    std::sort(sorted_ids.begin(), sorted_ids.end());
+
+    if (navigator_->getLeaderID() == 1 &&
+        sorted_ids == std::vector<int>{1, 2, 3}) {
+        correction = formation_cog_correction_;
+    }
+}
+
+ bool ids_changed = assembled_ids != cached_assembled_ids_;
+
+if (!ids_changed && formation_mass_ > 0.0 &&
+    model_revision == cached_module_model_revision_ &&
+    correction_revision == cached_cog_correction_revision_)
+    return true;
 
   int N = assembled_ids.size();
   if (ids_changed) {
@@ -597,8 +679,9 @@ bool BeetleUnifiedController::updateFormationGeometry()
                       formation_mass_);
     return false;
   }
-  formation_cog_offset_ = weighted_cog_offset / formation_mass_;
-  formation_inertia_ = computeFormationInertia(assembled_ids, formation_cog_offset_);
+  const Eigen::Vector3d nominal_cog = weighted_cog_offset / formation_mass_;
+  formation_cog_offset_ = nominal_cog + formation_cog_correction_;
+  formation_inertia_ = computeFormationInertia(assembled_ids, nominal_cog);
   //add
   // NaN・無限大の確認
   if (!formation_inertia_.allFinite()) {
@@ -620,7 +703,18 @@ bool BeetleUnifiedController::updateFormationGeometry()
  
   cached_assembled_ids_ = assembled_ids;  // ε-fix: latch
   cached_module_model_revision_ = model_revision;
+
+  cached_cog_correction_revision_ = correction_revision;
   //add
+  geometry_msgs::Vector3Stamped applied;
+  applied.header.stamp = ros::Time::now();
+  applied.header.frame_id = navigator_->getMyName() +
+    std::to_string(navigator_->getLeaderID()) + "/root";
+  applied.vector.x = correction.x();
+  applied.vector.y = correction.y();
+  applied.vector.z = correction.z();
+  formation_cog_correction_applied_pub_.publish(applied);
+  
   ++formation_geometry_revision_;
   // Geometry actually changed → spinals' one-shot torque_alloc_inv + cascade
   // gains are stale. Re-arm so computeUnifiedAllocation() will re-send this

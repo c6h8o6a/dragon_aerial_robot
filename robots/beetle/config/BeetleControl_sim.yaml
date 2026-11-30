@@ -1,6 +1,9 @@
 aerial_robot_control_name: aerial_robot_control/beetle_controller
 
 controller:
+  formation_cog_correction_x: 0.04246
+  formation_cog_correction_y: 0.0
+  formation_cog_correction_z: 0.0
   torque_allocation_matrix_inv_pub_interval: 0.05
   wrench_allocation_matrix_pub_interval: 0.1
   gimbal_calc_in_fc : true
@@ -154,7 +157,7 @@ controller:
     limit_i: 20.0
     limit_d: 20.0
 
-    need_d_control: true
+    need_d_control: false
 
   # ========== Unified mode PID overrides ==========
   # Applied when entering unified control mode; restored on exit.
@@ -194,7 +197,7 @@ controller:
     p_gain: 6.0
     # 5.0/0.2/3.0 -> 6.0/0.2/3.3 reduced fast lemniscate Z RMS
     # by 17%, with 0.10 m step overshoot below 9% and ~2 s settling.
-    i_gain: 0.2
+    i_gain: 1.5 #0.2
     d_gain: 3.3
     limit_sum: 25.0
     limit_p: 25.0
