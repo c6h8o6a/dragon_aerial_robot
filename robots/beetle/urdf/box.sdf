@@ -24,7 +24,7 @@
     <collision name="collision">
       <geometry>
         <mesh>
-          <uri>file:///home/newuser/ros/jsk_aerial_robot_ws/src/jsk_aerial_robot/robots/beetle/urdf/box.STL</uri>
+	  <uri>model://beetle/urdf/box.STL</uri>
           <scale>0.001 0.001 0.001</scale>
         </mesh>
       </geometry>
@@ -43,7 +43,7 @@
     <visual name="visual">
       <geometry>
         <mesh>
-          <uri>file:///home/newuser/ros/jsk_aerial_robot_ws/src/jsk_aerial_robot/robots/beetle/urdf/box.STL</uri>
+	  <uri>model://beetle/urdf/box.STL</uri>
 	  <scale>0.001 0.001 0.001</scale>
         </mesh>
       </geometry>
