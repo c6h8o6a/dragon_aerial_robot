@@ -1,4 +1,4 @@
-g// -*- mode: c++ -*-
+// -*- mode: c++ -*-
 
 #include <beetle/beetle_navigation.h>
 #include <aerial_robot_control/util/joy_parser.h>
