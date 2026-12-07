@@ -30,9 +30,9 @@ import statistics
 import threading
 from tf.transformations import euler_from_quaternion
 import rospy
-import rostopic
 import tf2_ros
-from std_msgs.msg import Float64, Float64MultiArray
+from std_msgs.msg import Float32MultiArray, Float64, Float64MultiArray
+from aerial_robot_msgs.msg import PoseControlPid
 
 PID_TOPIC = '/assemble/debug/pose/pid'
 OBSERVER_TOPIC = '/beetle1/unified_control/model_error_estimate'
@@ -41,6 +41,141 @@ OBSERVER_TOPIC = '/beetle1/unified_control/model_error_estimate'
 def vec3(transform):
     t = transform.transform.translation
     return (t.x, t.y, t.z)
+
+
+def inverse_pwm(pwm_us, voltage, ref):
+    """Exact inverse of the SQRT_MODE command law, not a thrust measurement."""
+    vref, c0, c1, c2 = (float(ref[k]) for k in
+                         ('voltage', 'polynominal0', 'polynominal1', 'polynominal2'))
+    p = float(pwm_us) / 20.0
+    if not all(math.isfinite(x) for x in (voltage, vref, c0, c1, c2, p)) or voltage <= 0 or vref <= 0 or c2 <= 0:
+        raise ValueError('invalid voltage or motor coefficients')
+    if 2*c2*p+c1 < 0:
+        raise ValueError('PWM outside increasing calibration branch')
+    f = (c0 + (c1*p+c2*p*p)/10.0)*(voltage/vref)**2
+    if not math.isfinite(f) or f < 0:
+        raise ValueError('invalid reconstructed thrust')
+    return f
+
+
+def reconstruct(pwm, angles, voltage, refs, min_us, max_us, min_thrust):
+    n = 4
+    if len(angles) != n or len(pwm) not in (n, 2*n) or any(pwm[n:]):
+        raise ValueError('unexpected rotor count or nonzero trailing PWM components')
+    if not math.isfinite(voltage) or voltage <= 0:
+        raise ValueError('invalid voltage')
+    ref = min(refs, key=lambda r: abs(float(r['voltage'])-voltage))
+    out = []
+    for p, theta in zip(pwm[:n], angles):
+        if not math.isfinite(theta) or abs(theta) > math.pi:
+            raise ValueError('invalid measured gimbal angle')
+        # Conservative validity gate: no idle or clipped samples in this observer.
+        if not min_us + 1 < p < max_us - 1:
+            raise ValueError('idle or clipped PWM')
+        f = inverse_pwm(p, voltage, ref)
+        if f <= min_thrust + 0.05:
+            raise ValueError('minimum thrust clamp')
+        out.extend((f, theta))
+    return out
+
+
+def start_integrated_pwm_bridge():
+    import rospy
+    from spinal.msg import Pwms
+    from sensor_msgs.msg import JointState
+    from std_msgs.msg import Float32, Float32MultiArray
+
+    sim = bool(rospy.get_param('~pwm_simulation', rospy.get_param('/use_sim_time', False)))
+    angle_age = float(rospy.get_param('~angle_max_age', 0.30))
+    voltage_age = float(rospy.get_param('~voltage_max_age', 1.5))
+    if not (0 < angle_age <= 0.30 and 0 < voltage_age <= 3.0):
+        raise ValueError('invalid age limits')
+
+    class Module:
+        def __init__(self, module_id):
+            self.ns = '/beetle%d' % module_id
+            self.lock = threading.Lock()
+            self.angle = self.voltage = None
+            self.sim_change = None
+            cfg = rospy.get_param(self.ns + '/motor_info')
+            if int(cfg['pwm_conversion_mode']) != 0:
+                raise ValueError(self.ns + ': only SQRT_MODE supported')
+            self.min_us = 2000*float(cfg['min_pwm'])
+            self.max_us = 2000*float(cfg['max_pwm'])
+            self.min_thrust = float(cfg.get('min_thrust', 0.0))
+            self.refs = [cfg['ref%d' % i] for i in range(1, int(cfg['vel_ref_num'])+1)]
+            if not self.refs or not (0 < self.min_us < self.max_us <= 2000):
+                raise ValueError(self.ns + ': invalid motor calibration')
+            for r in self.refs:
+                if not all(math.isfinite(float(r[k])) for k in ('voltage','polynominal0','polynominal1','polynominal2')) or float(r['voltage']) <= 0 or float(r['polynominal2']) <= 0:
+                    raise ValueError(self.ns + ': invalid reference coefficients')
+            self.pub = rospy.Publisher(self.ns + '/pwm_observer_thrust', Float32MultiArray, queue_size=1)
+            self.subs = [rospy.Subscriber(self.ns + '/joint_states', JointState, self.on_joint, queue_size=1)]
+            if sim:
+                # Gazebo Spinal uses motor_info_[0].voltage by default, then
+                # changes via set_sim_voltage. Make the experiment reproducible:
+                # explicitly set voltage at startup, and track subsequent commands.
+                voltage = float(rospy.get_param('~sim_voltage_%d' % module_id,
+                                   rospy.get_param('~sim_voltage', self.refs[0]['voltage'])))
+                if not math.isfinite(voltage) or voltage <= 0:
+                    raise ValueError('invalid simulation voltage')
+                self.subs.append(rospy.Subscriber(self.ns + '/set_sim_voltage', Float32, self.on_sim_voltage, queue_size=1))
+                self.sim_pub = rospy.Publisher(self.ns + '/set_sim_voltage', Float32, queue_size=1, latch=True)
+                self.sim_pub.publish(Float32(data=voltage))
+                rospy.loginfo('%s: set Gazebo voltage %.3f V (start on ground)', self.ns, voltage)
+            else:
+                self.subs.append(rospy.Subscriber(self.ns + '/battery_voltage_status', Float32, self.on_voltage, queue_size=1))
+            self.subs.append(rospy.Subscriber(self.ns + '/motor_pwms', Pwms, self.on_pwm, queue_size=1))
+
+        def on_voltage(self, msg):
+            with self.lock:
+                self.voltage = (rospy.Time.now(), float(msg.data))
+
+        def on_sim_voltage(self, msg):
+            now = rospy.Time.now()
+            with self.lock:
+                if self.voltage is None or abs(self.voltage[1] - float(msg.data)) > 1e-6:
+                    self.sim_change = now
+                self.voltage = (now, float(msg.data))
+
+        def on_joint(self, msg):
+            names = dict(zip(msg.name, msg.position))
+            a = [names.get('gimbal%d' % i, math.nan) for i in range(1, 5)]
+            if not all(math.isfinite(x) for x in a):
+                return  # partial unrelated JointState, previous valid sample ages out
+            now = rospy.Time.now()
+            stamp = msg.header.stamp if msg.header.stamp != rospy.Time() else now
+            with self.lock:
+                self.angle = (stamp, a)
+
+        def on_pwm(self, msg):
+            now = rospy.Time.now()
+            with self.lock:
+                a, v, change = self.angle, self.voltage, self.sim_change
+            result = []
+            try:
+                if a is None or v is None or not 0 <= (now-a[0]).to_sec() <= angle_age:
+                    raise ValueError('stale/missing measured joints or voltage')
+                if sim:
+                    # Spinal recomputes its voltage factor every 500 ms.
+                    if change is None or (now-change).to_sec() < 0.65:
+                        raise ValueError('simulation voltage settling')
+                elif not 0 <= (now-v[0]).to_sec() <= voltage_age:
+                    raise ValueError('stale battery voltage')
+                result = reconstruct(list(msg.motor_value), a[1], v[1], self.refs,
+                                     self.min_us, self.max_us, self.min_thrust)
+            except (ValueError, TypeError, KeyError, ZeroDivisionError) as e:
+                rospy.logwarn_throttle(2.0, self.ns + ': ' + str(e))
+            self.pub.publish(Float32MultiArray(data=result))
+
+    import rosgraph
+    publishers, _, _ = rosgraph.Master(rospy.get_name()).getSystemState()
+    for topic, nodes in publishers:
+        if topic in ('/beetle1/pwm_observer_thrust', '/beetle3/pwm_observer_thrust') and nodes:
+            raise RuntimeError('Stop the other PWM bridge first: %s %s' % (topic, nodes))
+    modules = [Module(i) for i in (1, 3)]
+    rospy.loginfo('Integrated PWM observer bridge active: %s, measured joint angles, no MCU changes', 'Gazebo' if sim else 'real')
+    return modules
 
 
 class MassEstimationNode:
@@ -52,7 +187,15 @@ class MassEstimationNode:
         self.beetle1_mass = float(rospy.get_param('~beetle1_mass', 3.6912934))
         self.beetle3_mass = float(rospy.get_param('~beetle3_mass', 3.6912934))
         self.min_payload_mass = float(rospy.get_param('~min_payload_mass', 0.20))
-        self.tf_timeout = float(rospy.get_param('~tf_timeout', 0.20))
+        # Use a nonblocking TF lookup; never stall the 40 Hz observer callback.
+        self.tf_max_age = float(rospy.get_param('~tf_max_age', 0.30))
+        if not 0 < self.tf_max_age <= 1.0:
+            raise ValueError('tf_max_age must be in (0, 1] seconds')
+        self.current_model_mass = self.model_mass
+        self.last_position_status = None
+        self.last_position_status_time = -1.0
+        self.last_position_sample_time = -1.0
+        self.last_valid_position_time = -1.0
         self.leader_frame = rospy.get_param('~leader_frame', 'beetle1/cog')
         self.box_cog_frame = rospy.get_param('~box_cog_frame', 'beetle2/cog')
         self.box_root_frame = rospy.get_param('~box_root_frame', 'beetle2/root')
@@ -98,24 +241,79 @@ class MassEstimationNode:
 
         self.observer_total_mass_pub = rospy.Publisher(
             '/mass_estimation/observer_total_mass', Float64, queue_size=20)
+        # The command topic is deliberately nonlatched. These two are DATA only.
+        # [event ROS seconds, token, dm, x, y, z, box_shift_x, box_shift_y,
+        #  box_shift_z, total model mass]; xyz is expressed in box root axes.
+        self.payload_candidate_pub = rospy.Publisher(
+            '/mass_estimation/payload_candidate', Float64MultiArray, queue_size=10, latch=True)
+        self.applied_payload_pub = rospy.Publisher(
+            '/mass_estimation/applied_payload', Float64MultiArray, queue_size=10, latch=True)
+        self.position_sample_pub = rospy.Publisher(
+            '/mass_estimation/position_sample', Float64MultiArray, queue_size=20)
+        self.position_status_pub = rospy.Publisher(
+            '/mass_estimation/position_status', Float64MultiArray, queue_size=10, latch=True)
+        self.saved_candidate = None
+        self.saved_applied = None
         self.setup_online_payload()
         self.tf_buffer = tf2_ros.Buffer(cache_time=rospy.Duration(10.0))
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer)
 
-        # Retain runtime resolution of the project's custom PID message.
-        pid_class, _, _ = rostopic.get_topic_class(PID_TOPIC, blocking=True)
-        observer_class, _, _ = rostopic.get_topic_class(OBSERVER_TOPIC, blocking=True)
-        if pid_class is None or observer_class is None:
-            raise RuntimeError('Required ROS topics are not available')
-
-        rospy.Subscriber(PID_TOPIC, pid_class, self.on_pid, queue_size=100)
-        rospy.Subscriber(OBSERVER_TOPIC, observer_class, self.on_observer, queue_size=100)
+        # Start the bridge before waiting for any observer/flight data. Both
+        # message types are fixed in this repository; no blocking type lookup.
+        pwm_flags = [bool(rospy.get_param('/beetle%d/controller/spinal_observer_input' % i, False))
+                     for i in (1, 3)]
+        if pwm_flags[0] != pwm_flags[1]:
+            raise RuntimeError('BEETLE1 and BEETLE3 spinal_observer_input must match')
+        self.pwm_modules = start_integrated_pwm_bridge() if pwm_flags[0] else []
+        self.pid_sub = rospy.Subscriber(PID_TOPIC, PoseControlPid, self.on_pid, queue_size=10)
+        self.observer_sub = rospy.Subscriber(OBSERVER_TOPIC, Float32MultiArray,
+                                             self.on_observer, queue_size=5)
+        self.record_timer = rospy.Timer(rospy.Duration(1.0), self.republish_payload_record)
         rospy.loginfo('Mass + payload position estimator: model_mass=%.6f kg, '
                       'box_model_mass=%.3f kg, i_baseline=%.6f',
                       self.model_mass, self.box_model_mass, self.i_baseline)
-        rospy.loginfo('Position reference frame: %s (nominal formation CoG reconstructed '
-                      'from module CoG TF and nominal masses)', self.leader_frame)
+        rospy.loginfo('Position reference frame: %s; controller model CoG used directly',
+                      self.leader_frame)
 
+
+    def payload_record(self, req, event_time):
+        dm, x, y, z = req[3:7]
+        frac = dm / (self.box_model_mass + dm)
+        return [event_time, req[1], dm, x, y, z,
+                frac*x, frac*y, frac*z, self.model_mass + dm]
+
+    def republish_payload_record(self, _event):
+        # Repeat historical records for rosbag, without issuing any new command.
+        with self.online_lock:
+            candidate = self.saved_candidate
+            applied = self.saved_applied
+        if candidate is not None:
+            self.payload_candidate_pub.publish(Float64MultiArray(data=candidate))
+        if applied is not None:
+            self.applied_payload_pub.publish(Float64MultiArray(data=applied))
+
+    def position_status(self, code, now):
+        # 0=valid; 1=malformed; 2=model changed/residual; 3=model mismatch;
+        # 4=torque disabled; 5=nonpositive/small payload; 6=TF missing/stale;
+        # 7=invalid CoG or estimate. Report transitions and once per second.
+        if (code != self.last_position_status or now < self.last_position_status_time or
+                now - self.last_position_status_time >= 1.0):
+            self.position_status_pub.publish(Float64MultiArray(data=[now, float(code)]))
+            self.last_position_status = code
+            self.last_position_status_time = now
+        if code == 0:
+            self.last_valid_position_time = now
+        elif self.online_enabled:
+            with self.online_lock:
+                if self.online_request is None:
+                    # Only a brief TF failure may be skipped. Other failures
+                    # (invalid mass, model mismatch, etc.) still clear the window.
+                    gap = now - self.last_valid_position_time
+                    short_tf_gap = (
+                        code == 6 and self.last_valid_position_time >= 0.0
+                        and 0.0 <= gap <= 0.25)
+                    if not short_tf_gap:
+                        self.online_samples.clear()
 
     def setup_online_payload(self):
         prefix = '/beetle1/controller/online_payload_update/'
@@ -213,7 +411,7 @@ class MassEstimationNode:
             if self.online_ready_since is None or now - self.online_ready_since < self.online_settle:
                 self.online_samples.clear()
                 return
-            if self.online_samples and now - self.online_samples[-1][0] > 0.5:
+            if self.online_samples and not 0.0 <= now - self.online_samples[-1][0] <= 0.25:
                 self.online_samples.clear()
             self.online_samples.append((now, dm, x, y))
             while self.online_samples and now - self.online_samples[0][0] > self.online_window:
@@ -235,6 +433,10 @@ class MassEstimationNode:
             self.online_request = [1.0, token, start, mass, px, py, self.online_z,
                                    self.online_ramp, float(self.online_steps)]
             self.online_phase = 1
+            self.saved_candidate = self.payload_record(self.online_request, now)
+            self.payload_candidate_pub.publish(Float64MultiArray(data=self.saved_candidate))
+            rospy.logwarn('Payload candidate: token=%.0f dm=%.6f x=%.6f y=%.6f z=%.6f',
+                          token, mass, px, py, self.online_z)
             rospy.logwarn('Online payload converged: dm=%.4f kg, Box xy=(%.4f, %.4f) m; preparing both modules', mass, px, py)
 
     def on_online_timer(self, _event):
@@ -281,6 +483,10 @@ class MassEstimationNode:
                                                and abs(s[4] - self.model_mass - req[3]) < 0.01 for s in status):
                     self.online_done = True
                     self.online_applied_seen = True
+                    self.saved_applied = self.payload_record(req, now)
+                    self.applied_payload_pub.publish(Float64MultiArray(data=self.saved_applied))
+                    rospy.logwarn('Payload applied: token=%.0f dm=%.6f x=%.6f y=%.6f z=%.6f',
+                                  req[1], req[3], req[4], req[5], req[6])
                     rospy.logwarn('Online payload applied on BOTH modules: total mass %.4f kg', self.model_mass + req[3])
                 elif now > start + self.online_ramp + 5.0:
                     self.online_done = True
@@ -296,34 +502,46 @@ class MassEstimationNode:
             return
 
         self.i_term_pub.publish(Float64(data=iz))
-        self.i_mass_pub.publish(Float64(data=self.model_mass * iz / self.gravity))
+        self.i_mass_pub.publish(Float64(data=self.current_model_mass * iz / self.gravity))
         self.i_corrected_pub.publish(
-            Float64(data=self.model_mass * (iz - self.i_baseline) / self.gravity))
+            Float64(data=self.current_model_mass * (iz - self.i_baseline) / self.gravity))
 
-    def pos(self, source_frame):
-        t = self.tf_buffer.lookup_transform(
-            self.leader_frame, source_frame,
-            rospy.Time(0), rospy.Duration(self.tf_timeout))
-        return vec3(t)
-
-    def box_yaw(self):
-        t = self.tf_buffer.lookup_transform(
-            self.leader_frame,
-            self.box_root_frame,
-            rospy.Time(0),
-            rospy.Duration(self.tf_timeout))
-        
-        q = t.transform.rotation
-        _, _, yaw = euler_from_quaternion(
-            [q.x, q.y, q.z, q.w])
-        
-        return yaw
+    def box_geometry(self, receipt):
+        # Resolve the latest available time for BOTH transform paths.
+        zero = rospy.Duration(0.0)
+        latest_root = self.tf_buffer.lookup_transform(
+            self.leader_frame, self.box_root_frame, rospy.Time(0), zero)
+        latest_cog = self.tf_buffer.lookup_transform(
+            self.leader_frame, self.box_cog_frame, rospy.Time(0), zero)
+        if latest_root.header.stamp == rospy.Time():
+            raise ValueError('box root TF missing dynamic timestamp')
+        stamps = [t.header.stamp for t in (latest_root, latest_cog)
+                  if t.header.stamp != rospy.Time()]
+        stamp = min(stamps)
+        age = (receipt - stamp).to_sec()
+        if not -0.05 <= age <= self.tf_max_age:
+            raise ValueError('common box TF age %.3f s' % age)
+        # Do not mix independently timed root and CoG positions.
+        # Nonblocking: if either path is unavailable at the common time,
+        # skip this observation rather than fabricate/extrapolate a transform.
+        root = self.tf_buffer.lookup_transform(
+            self.leader_frame, self.box_root_frame, stamp, zero)
+        cog = self.tf_buffer.lookup_transform(
+            self.leader_frame, self.box_cog_frame, stamp, zero)
+        q = root.transform.rotation
+        _, _, yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])
+        values = vec3(cog) + vec3(root) + (yaw,)
+        if not all(math.isfinite(v) for v in values):
+            raise ValueError('nonfinite box TF')
+        return vec3(cog), vec3(root), yaw
 
     @staticmethod
     def publish_xy(pub, x, y):
         pub.publish(Float64MultiArray(data=[x, y]))
 
     def on_observer(self, msg):
+        receipt = rospy.Time.now()
+        now = receipt.to_sec()
         try:
             dm = float(msg.data[0])
             dx_form = float(msg.data[1])
@@ -331,35 +549,44 @@ class MassEstimationNode:
             reported_model_mass = float(msg.data[6])
         except (AttributeError, IndexError, TypeError, ValueError):
             rospy.logwarn_throttle(5.0, 'Unexpected model_error_estimate layout')
+            self.position_status(1, now)
             return
-        if not all(math.isfinite(x) for x in (dm, dx_form, dy_form, reported_model_mass)):
+        if not all(math.isfinite(x) for x in (dm, dx_form, dy_form, reported_model_mass)) or reported_model_mass <= 0:
+            self.position_status(1, now)
             return
+        self.current_model_mass = reported_model_mass
         self.observer_mass_pub.publish(Float64(data=dm))
         self.observer_total_mass_pub.publish(Float64(data=reported_model_mass + dm))
         # After committing a new model, dm is a RESIDUAL, not a second payload.
         if self.online_enabled and self.online_request is not None and abs(reported_model_mass - self.model_mass) > 0.01:
+            self.position_status(2, now)
             return
         if abs(reported_model_mass - self.model_mass) > 0.01:
             rospy.logwarn_throttle(
                 5.0, 'Model-mass mismatch: node=%.5f, controller=%.5f',
                 self.model_mass, reported_model_mass)
+            self.position_status(3, now)
             return
 
         # A disabled torque observer normally leaves x/y at zero, which must
         # NOT be interpreted as a valid inferred payload position.
-        if self.require_torque_enabled and not rospy.get_param(self.torque_param, False):
+        if self.require_torque_enabled and not rospy.get_param_cached(self.torque_param, False):
             rospy.logwarn_throttle(
                 5.0, 'Torque observer is not confirmed enabled (%s). '
                 'Set it in the controller config and restart the controller.',
                 self.torque_param)
+            self.position_status(4, now)
             return
 
-        if abs(dm) < self.min_payload_mass:
+        # This is an added-positive-mass experiment, not removal estimation.
+        if dm < self.min_payload_mass:
             rospy.logwarn_throttle(
                 5.0, 'Unmodeled mass %.3f kg is too close to zero for payload-position '
-                'division (threshold %.3f kg).', dm, self.min_payload_mass)
+                'division (positive threshold %.3f kg).', dm, self.min_payload_mass)
+            self.position_status(5, now)
             return
         if self.box_model_mass + dm <= 0.0 or reported_model_mass + dm <= 0.0:
+            self.position_status(5, now)
             return
 
         # Formation delta CoM from gravity residual -> added mass location
@@ -377,23 +604,18 @@ class MassEstimationNode:
         weight_G_x = tau_y_corrected / (dm * self.gravity)
         weight_G_y = -tau_x_corrected / (dm * self.gravity)
 
-        try:
-            # All positions are expressed in leader virtual CoG axes.
-            # The leader itself is the coordinate origin.
-            box_cog = self.pos(self.box_cog_frame)
-            beetle3_cog = self.pos(self.follower_frame)
-            box_root = self.pos(self.box_root_frame)
-        except (tf2_ros.LookupException, tf2_ros.ConnectivityException,
-                tf2_ros.ExtrapolationException) as exc:
-            rospy.logwarn_throttle(5.0, 'Unable to compute box-relative CoM: %s', str(exc))
-            return
-
-        # Original assembly CoG (nominal masses, WITHOUT 1-kg payload).
-        if len(msg.data) < 10:
-            rospy.logwarn_throttle(5.0, 'Corrected formation CoG unavailable')
+        if len(msg.data) < 10 or not all(math.isfinite(float(v)) for v in msg.data[:10]):
+            self.position_status(7, now)
             return
         G_model_x = float(msg.data[7])
         G_model_y = float(msg.data[8])
+        try:
+            box_cog, box_root, yaw = self.box_geometry(receipt)
+        except (tf2_ros.LookupException, tf2_ros.ConnectivityException,
+                tf2_ros.ExtrapolationException, ValueError) as exc:
+            rospy.logwarn_throttle(5.0, 'Unable to compute box-relative CoM: %s', str(exc))
+            self.position_status(6, now)
+            return
 
         # Actual box root position in nominal assembly CoG coordinates.
         box_G_x = box_root[0] - G_model_x
@@ -404,14 +626,6 @@ class MassEstimationNode:
         dx = weight_G_x - box_G_x
         dy = weight_G_y - box_G_y
 
-        # 箱とリーダーの相対Yaw角
-        try:
-            yaw = self.box_yaw()
-        except (tf2_ros.LookupException,
-                tf2_ros.ConnectivityException,
-                tf2_ros.ExtrapolationException):
-            return
-        
         c = math.cos(yaw)
         s = math.sin(yaw)
 
@@ -426,12 +640,19 @@ class MassEstimationNode:
 
         if not all(math.isfinite(x) for x in (
                 weight_box_x, weight_box_y, box_shift_x, box_shift_y)):
+            self.position_status(7, now)
             return
 
         self.publish_xy(self.payload_formation_pub, weight_G_x, weight_G_y)
         self.publish_xy(self.box_root_formation_pub, box_G_x, box_G_y)
         self.publish_xy(self.payload_box_pub, weight_box_x, weight_box_y)
         self.publish_xy(self.box_cog_shift_pub, box_shift_x, box_shift_y)
+        self.position_status(0, now)
+        # Internal ROS timestamp survives distorted bag receipt timestamps.
+        if now < self.last_position_sample_time or now - self.last_position_sample_time >= 0.10:
+            self.position_sample_pub.publish(Float64MultiArray(data=[
+                now, dm, weight_box_x, weight_box_y, box_shift_x, box_shift_y]))
+            self.last_position_sample_time = now
         self.online_sample(dm, weight_box_x, weight_box_y, msg.data, box_cog, box_root)
 
         rospy.loginfo_throttle(

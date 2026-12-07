@@ -678,6 +678,17 @@ bool BeetleUnifiedController::advanceOnlinePayloadModel(bool ready, bool in_hove
     const double limit = getAllocationThrustLimit();
     const auto commands = getModuleCommands();
     ready = std::isfinite(limit) && limit > 0.0;
+    if (ready && spinal_observer_input_) {
+      Eigen::VectorXd measured_components;
+      if (!copySpinalComponents({1, 3}, measured_components)) {
+        ready = false;
+      } else {
+        for (Eigen::Index k = 0; k + 1 < measured_components.size(); k += 2) {
+          if (std::hypot(measured_components(k), measured_components(k+1)) > 0.80 * limit)
+            ready = false;
+        }
+      }
+    }
     for (int active_id : {1, 3}) {
       const auto it = commands.find(active_id);
       if (it == commands.end() || it->second.full_thrusts.size() != static_cast<size_t>(motor_num_per_module_)) {

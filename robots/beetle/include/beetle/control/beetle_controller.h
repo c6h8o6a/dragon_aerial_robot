@@ -178,6 +178,7 @@ namespace aerial_robot_control
     // or assembled-id change), the follower local cascade one-shot is re-armed
     // so the spinal does not keep a stale torque_alloc_inv.
     uint64_t prev_formation_revision_ = 0;
+    bool pwm_observer_paused_ = false;
     spinal::FourAxisCommand unified_thrust_cmd_;
     bool unified_cmd_received_;
     ros::Time unified_cmd_stamp_;

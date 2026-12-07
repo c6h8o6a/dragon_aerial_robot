@@ -407,6 +407,7 @@ namespace aerial_robot_control
     // Reset wrench comp timer to avoid abnormal du on first post-exit frame
     prev_comp_update_time_ = -1;
 
+    pwm_observer_paused_ = false;
     // Phase U2: deactivate formation observer on exiting unified mode
     if (formation_observer_) {
       formation_observer_->setActive(false);
@@ -3583,10 +3584,13 @@ ROS_WARN_THROTTLE(
             unified_external_wrench_feedback_settle_vel_;
     const bool spinal_input_ready = unified_controller_->spinalObserverInputReady();
     if (is_leader && !spinal_input_ready && formation_observer_) {
-      formation_observer_->reset();
-      unified_external_wrench_feedback_bias_ready_ = false;
-      unified_external_wrench_feedback_bias_samples_ = 0;
-      unified_external_wrench_feedback_bias_.setZero();
+      if (!pwm_observer_paused_) {
+        formation_observer_->reset();
+        unified_external_wrench_feedback_bias_ready_ = false;
+        unified_external_wrench_feedback_bias_samples_ = 0;
+        unified_external_wrench_feedback_bias_.setZero();
+        pwm_observer_paused_ = true;
+      }
       ROS_WARN_THROTTLE(2.0, "[SpinalObserver] missing/stale/clipped PWM-derived thrust; observer paused");
     }
     const bool observer_feedback_base_ready = spinal_input_ready &&
@@ -4041,12 +4045,16 @@ ROS_WARN_THROTTLE(
                     formation_inertia_cog,
                     cog_rot_eigen, vel_formation_w, omega_cog,
                     observer_wrench_cog, du);
+                pwm_observer_paused_ = false;
               } else {
-                // No PC-QP fallback in Spinal mode: mixing inputs causes a false residual.
-                formation_observer_->reset();
-                unified_external_wrench_feedback_bias_ready_ = false;
-                unified_external_wrench_feedback_bias_samples_ = 0;
-                unified_external_wrench_feedback_bias_.setZero();
+                // No PC-QP fallback. Reset only on transition into invalid input.
+                if (!pwm_observer_paused_) {
+                  formation_observer_->reset();
+                  unified_external_wrench_feedback_bias_ready_ = false;
+                  unified_external_wrench_feedback_bias_samples_ = 0;
+                  unified_external_wrench_feedback_bias_.setZero();
+                  pwm_observer_paused_ = true;
+                }
               }
             }
           }
