@@ -456,6 +456,7 @@ namespace aerial_robot_control
   void BeetleController::initUnifiedMode(bool is_leader)
   {
     tf::Vector3 cur_pos = estimator_->getPos(Frame::COG, estimate_mode_);
+    unified_controller_->resetFormationGeometry();
     unified_controller_->updateFormationGeometry();
 
     // Determine whether we are switching from stable hover (I-terms accumulated)
@@ -637,6 +638,7 @@ namespace aerial_robot_control
       prev_unified_control_mode_ = false;
       unified_controller_->resetCascadeAllocSent();
       unified_controller_->resetQPState();
+      unified_controller_->resetFormationGeometry();
       unified_reference_warmup_count_ = 0;
       local_unified_cascade_setup_sent_ = false;
       last_unified_torque_alloc_inv_pub_time_ = -1.0;

@@ -621,7 +621,7 @@ if (!ids_changed && formation_mass_ > 0.0 &&
     model_revision == cached_module_model_revision_ &&
     correction_revision == cached_cog_correction_revision_)
     return true;
-
+ 
   int N = assembled_ids.size();
   if (ids_changed) {
     cached_module_offsets_from_leader_.clear();

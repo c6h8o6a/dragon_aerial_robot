@@ -169,6 +169,17 @@ public:
 
   /** @brief Update formation CoG offset and inertia from current TF. */
   bool updateFormationGeometry();
+  void resetFormationGeometry()
+  {
+    cached_assembled_ids_.clear();
+    cached_module_offsets_from_leader_.clear();
+    cached_module_rotations_from_leader_.clear();
+
+    formation_mass_ = 0.0;
+    cascade_alloc_sent_ = false;
+
+    navigator_->clearUnifiedFormationOffsetBody();
+  }
 
   // Per-module output commands
   struct ModuleCommand {

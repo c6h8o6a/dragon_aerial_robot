@@ -47,10 +47,18 @@ namespace aerial_robot_navigation
 
     // Unified control mode flag — set by BeetleController, read by navigation
     // to skip leader-follower specific logic (e.g. CoG→CoM conversion).
-    void setUnifiedControlMode(bool mode) {
-      std::lock_guard<std::mutex> lock(mutex_assembly_state_);
+    void setUnifiedControlMode(bool mode)
+    {
+      std::lock_guard<std::mutex> lock(
+        mutex_assembly_state_);
+
       unified_control_mode_ = mode;
+
+      if (!mode) {
+        clearUnifiedFormationOffsetBody();
+      }
     }
+    
     bool getUnifiedControlMode() {
       std::lock_guard<std::mutex> lock(mutex_assembly_state_);
       return unified_control_mode_;
@@ -154,6 +162,14 @@ namespace aerial_robot_navigation
 
       offset = unified_formation_offset_body_;
       return true;
+    }
+    void clearUnifiedFormationOffsetBody()
+    {
+    std::lock_guard<std::mutex> lock(
+        mutex_unified_formation_offset_);
+
+    unified_formation_offset_body_.setZero();
+    unified_formation_offset_valid_ = false;
     }
 
     bool pseudo_assembly_mode_;
