@@ -3187,8 +3187,9 @@ namespace aerial_robot_control
     // --- Formation geometry: each module computes locally ---
     markUnifiedDebugStage("formation_geometry_enter");
     if (!unified_controller_->updateFormationGeometry()) {
-      ROS_ERROR(
-        "[UnifiedCtrl] Initial formation geometry update failed");
+      ROS_ERROR_THROTTLE(
+			 1.0,
+			 "[UnifiedCtrl] Formation geometry update failed");
     }
     markUnifiedDebugStage("formation_geometry_ready");
     // Detect geometry changes (e.g., peer ModuleModel late-arrival flipping the

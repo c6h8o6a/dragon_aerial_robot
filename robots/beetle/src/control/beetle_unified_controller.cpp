@@ -626,6 +626,7 @@ if (!ids_changed && formation_mass_ > 0.0 &&
   if (ids_changed) {
     cached_module_offsets_from_leader_.clear();
     cached_module_rotations_from_leader_.clear();
+    navigator_->clearUnifiedFormationOffsetBody();
   };
   // for (int module_id : assembled_ids) {
   //   if (cached_module_offsets_from_leader_.count(module_id) > 0) continue;
