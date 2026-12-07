@@ -3191,6 +3191,12 @@ namespace aerial_robot_control
     // torque_alloc_inv built from the transient (pre-convergence) geometry.
     uint64_t cur_formation_rev = unified_controller_->getFormationRevision();
     if (cur_formation_rev != prev_formation_revision_) {
+      if (is_leader && formation_observer_) {
+	formation_observer_->reset();
+	unified_external_wrench_feedback_bias_ready_ = false;
+	unified_external_wrench_feedback_bias_samples_ = 0;
+	unified_external_wrench_feedback_bias_.setZero();
+      }
       if (!is_leader) local_unified_cascade_setup_sent_ = false;
       ROS_INFO("[UnifiedCtrl] id=%d formation_revision %lu → %lu, re-arm cascade one-shot",
                my_id, (unsigned long)prev_formation_revision_, (unsigned long)cur_formation_rev);
@@ -3554,6 +3560,7 @@ ROS_WARN_THROTTLE(
         const double model_mass = unified_controller_->getFormationMass();
         const double delta_mass = -est(2) / g;
         const double true_weight = (model_mass + delta_mass) * g;
+	const Eigen::Vector3d model_cog = robot_model_->getCogDesireOrientation<Eigen::Matrix3d>() * unified_controller_->getFormationCogOffset();
         std_msgs::Float32MultiArray model_error_msg;
         model_error_msg.data = {
           static_cast<float>(delta_mass),
@@ -3562,7 +3569,12 @@ ROS_WARN_THROTTLE(
           static_cast<float>(est(0)),
           static_cast<float>(est(1)),
           static_cast<float>(est(5)),
-          static_cast<float>(model_mass)};
+          static_cast<float>(model_mass),
+	  static_cast<float>(model_mass),
+	  static_cast<float>(model_cog.x()),
+	  static_cast<float>(model_cog.y()),
+	  static_cast<float>(model_cog.z())
+	};
         model_error_estimate_pub_.publish(model_error_msg);
       }
     }

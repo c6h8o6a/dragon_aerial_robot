@@ -209,10 +209,11 @@ class MassEstimationNode:
             return
 
         # Original assembly CoG (nominal masses, WITHOUT 1-kg payload).
-        G_model_x = (self.box_model_mass * box_cog[0]
-                     + self.beetle3_mass * beetle3_cog[0]) / self.module_model_mass
-        G_model_y = (self.box_model_mass * box_cog[1]
-                     + self.beetle3_mass * beetle3_cog[1]) / self.module_model_mass
+        if len(msg.data) < 10:
+            rospy.logwarn_throttle(5.0, 'Corrected formation CoG unavailable')
+            return
+        G_model_x = float(msg.data[7])
+        G_model_y = float(msg.data[8])
 
         # Actual box root position in nominal assembly CoG coordinates.
         box_G_x = box_root[0] - G_model_x

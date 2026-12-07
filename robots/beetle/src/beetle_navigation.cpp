@@ -492,18 +492,31 @@ void BeetleNavigator::assemblyNavCallback(const aerial_robot_msgs::FlightNavCons
     // baselink attitude. Yaw-only rotation keeps com_offset.z at zero during
     // formation pitch/roll, so modules never receive the height split needed to
     // keep the assembly CoG at the requested altitude.
-    tf::Transform cog2com_tf;
-    tf::transformKDLToTF(getCog2CoM<KDL::Frame>(), cog2com_tf);
+    // tf::Transform cog2com_tf;
+    // tf::transformKDLToTF(getCog2CoM<KDL::Frame>(), cog2com_tf);
+    Eigen::Vector3d formation_offset;
+    if (!getUnifiedFormationOffsetBody(formation_offset))
+      {
+	ROS_WARN_THROTTLE(
+			  1.0, "Formation geometry not ready");
+	return;
+      }
+
+    tf::Vector3 offset_body(
+			    formation_offset.x(),
+			    formation_offset.y(),
+			    formation_offset.z());
+    
     tf::Matrix3x3 prev_baselink_rot;
     prev_baselink_rot.setRPY(prev_final_target_baselink_rpy.x(),
                              prev_final_target_baselink_rpy.y(),
                              prev_target_yaw);
-    const tf::Vector3 prev_com_offset = prev_baselink_rot * cog2com_tf.getOrigin();
+    const tf::Vector3 prev_com_offset = prev_baselink_rot * offset_body;
     tf::Matrix3x3 target_baselink_rot;
     target_baselink_rot.setRPY(final_target_baselink_rpy.x(),
                                final_target_baselink_rpy.y(),
                                target_yaw);
-    const tf::Vector3 com_offset = target_baselink_rot * cog2com_tf.getOrigin();
+    const tf::Vector3 com_offset = target_baselink_rot * offset_body;
     const tf::Vector3 preserved_assembly_target = getTargetPos() + prev_com_offset;
     const bool pose_attitude_cmd =
         (msg->pitch_nav_mode == aerial_robot_msgs::FlightNav::POS_MODE ||
@@ -1334,6 +1347,37 @@ void BeetleNavigator::calculateAndPublishAssemblyCoGOdom()
 
 Eigen::Vector3d BeetleNavigator::calculateAssemblyCoGPosition()
 {
+  if (getUnifiedControlMode()) {
+    Eigen::Vector3d offset_body;
+
+    if (!getUnifiedFormationOffsetBody(offset_body)) {
+        return Eigen::Vector3d::Constant(std::numeric_limits<double>::quiet_NaN());
+    }
+    
+    try {
+        const std::string name =
+            my_name_ + std::to_string(getLeaderID());
+
+        const auto cog_tf =
+            tfBuffer_.lookupTransform(
+                "world", name + "/cog", ros::Time(0));
+
+        const auto root_tf =
+            tfBuffer_.lookupTransform(
+                "world", name + "/root", ros::Time(0));
+
+        const auto& t = cog_tf.transform.translation;
+        const auto& q = root_tf.transform.rotation;
+
+        Eigen::Vector3d p(t.x, t.y, t.z);
+        Eigen::Quaterniond R(q.w, q.x, q.y, q.z);
+
+        return p + R.normalized() * offset_body;
+
+    } catch (tf2::TransformException& ex) {return Eigen::Vector3d::Constant(std::numeric_limits<double>::quiet_NaN());
+    }
+  }
+  
   std::vector<int> assembled_ids = getAssemblyIds();
   Eigen::Vector3d cog_pos = Eigen::Vector3d::Zero();
   double total_mass = 0.0;

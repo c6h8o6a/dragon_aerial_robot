@@ -137,7 +137,24 @@ namespace aerial_robot_navigation
     int getMaxModuleNum(){return max_modules_num_;}
     tf2_ros::Buffer& getTfBuffer(){return tfBuffer_;}
 
-    virtual void calcCenterOfMoving();  
+    virtual void calcCenterOfMoving();
+    
+    void setUnifiedFormationOffsetBody(const Eigen::Vector3d& offset)
+    {
+      std::lock_guard<std::mutex> lock(mutex_unified_formation_offset_);
+      unified_formation_offset_body_ = offset;
+      unified_formation_offset_valid_ = true;
+    }
+
+    bool getUnifiedFormationOffsetBody(Eigen::Vector3d& offset)
+    {
+      std::lock_guard<std::mutex> lock(mutex_unified_formation_offset_);
+      if (!unified_formation_offset_valid_)
+        return false;
+
+      offset = unified_formation_offset_body_;
+      return true;
+    }
 
     bool pseudo_assembly_mode_;
   protected:
@@ -201,6 +218,9 @@ namespace aerial_robot_navigation
     virtual void assemblyNavCallback(const aerial_robot_msgs::FlightNavConstPtr & msg);
     virtual void joyStickControl(const sensor_msgs::JoyConstPtr & joy_msg) override;
     virtual void naviCallback(const aerial_robot_msgs::FlightNavConstPtr & msg) override;
+    std::mutex mutex_unified_formation_offset_;
+    Eigen::Vector3d unified_formation_offset_body_ =Eigen::Vector3d::Zero();
+    bool unified_formation_offset_valid_ = false;
 
   private:
     void setAssemblyFinalTargetBaselinkRotCallback(const spinal::DesireCoordConstPtr & msg);

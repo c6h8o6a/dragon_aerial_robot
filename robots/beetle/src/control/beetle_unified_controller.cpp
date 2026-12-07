@@ -680,8 +680,8 @@ if (!ids_changed && formation_mass_ > 0.0 &&
     return false;
   }
   const Eigen::Vector3d nominal_cog = weighted_cog_offset / formation_mass_;
-  formation_cog_offset_ = nominal_cog + formation_cog_correction_;
-  formation_inertia_ = computeFormationInertia(assembled_ids, nominal_cog);
+  formation_cog_offset_ = nominal_cog + correction;
+  formation_inertia_ = computeFormationInertia(assembled_ids, formation_cog_offset_);
   //add
   // NaN・無限大の確認
   if (!formation_inertia_.allFinite()) {
@@ -700,7 +700,18 @@ if (!ids_changed && formation_mass_ > 0.0 &&
     formation_mass_ = 0.0;
     return false;
   }
- 
+
+  Eigen::Vector3d local_offset;
+  Eigen::Matrix3d R_Li;
+  if (getModuleBodyOffsetFromLeader(navigator_->getMyID(), local_offset) &&
+      getModuleRotationFromLeader(navigator_->getMyID(), R_Li))
+    {
+      const Eigen::Vector3d offset_self =
+        R_Li.transpose() * (formation_cog_offset_ - local_offset);
+      
+      navigator_->setUnifiedFormationOffsetBody(offset_self);
+    }
+  
   cached_assembled_ids_ = assembled_ids;  // ε-fix: latch
   cached_module_model_revision_ = model_revision;
 
