@@ -457,7 +457,10 @@ namespace aerial_robot_control
   {
     tf::Vector3 cur_pos = estimator_->getPos(Frame::COG, estimate_mode_);
     unified_controller_->resetFormationGeometry();
-    unified_controller_->updateFormationGeometry();
+    if (!unified_controller_->updateFormationGeometry()) {
+    ROS_ERROR(
+        "[UnifiedCtrl] Initial formation geometry update failed");
+    }
 
     // Determine whether we are switching from stable hover (I-terms accumulated)
     // or starting from the ground (I-terms ≈ 0, no migration needed).
@@ -3183,7 +3186,10 @@ namespace aerial_robot_control
 
     // --- Formation geometry: each module computes locally ---
     markUnifiedDebugStage("formation_geometry_enter");
-    unified_controller_->updateFormationGeometry();
+    if (!unified_controller_->updateFormationGeometry()) {
+      ROS_ERROR(
+        "[UnifiedCtrl] Initial formation geometry update failed");
+    }
     markUnifiedDebugStage("formation_geometry_ready");
     // Detect geometry changes (e.g., peer ModuleModel late-arrival flipping the
     // formation from leader-only fallback to true heterogeneous mass-weighted).
