@@ -3570,7 +3570,6 @@ ROS_WARN_THROTTLE(
           static_cast<float>(est(1)),
           static_cast<float>(est(5)),
           static_cast<float>(model_mass),
-	  static_cast<float>(model_mass),
 	  static_cast<float>(model_cog.x()),
 	  static_cast<float>(model_cog.y()),
 	  static_cast<float>(model_cog.z())

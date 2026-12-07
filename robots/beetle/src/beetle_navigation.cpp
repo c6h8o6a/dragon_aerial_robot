@@ -914,29 +914,35 @@ void BeetleNavigator::update()
        getModuleState() == FOLLOWER);
 
   // Module CoG -> Assembly CoG offset in world frame
-  auto getAssemblyOffsetWorld = [this]() -> tf::Vector3
-  {
-    tf::Transform cog2com_tf;
-    tf::transformKDLToTF(
-        getCog2CoM<KDL::Frame>(), cog2com_tf);
+ Eigen::Vector3d formation_offset;
+ const bool formation_offset_ready =
+    getUnifiedFormationOffsetBody(formation_offset);
 
-    const tf::Vector3 baselink_rpy =
+ auto getAssemblyOffsetWorld =
+    [this, &formation_offset]() -> tf::Vector3
+    {
+      const tf::Vector3 offset_body(
+        formation_offset.x(),
+        formation_offset.y(),
+        formation_offset.z());
+
+      const tf::Vector3 baselink_rpy =
         getFinalTargetBaselinkRPY();
 
-    const double yaw = getTargetRPY().z();
+      const double yaw = getTargetRPY().z();
 
-    tf::Matrix3x3 R;
-    R.setRPY(
+      tf::Matrix3x3 R;
+      R.setRPY(
         baselink_rpy.x(),
         baselink_rpy.y(),
         yaw);
 
-    return R * cog2com_tf.getOrigin();
-  };
+      return R * offset_body;
+    };
 
   tf::Vector3 old_offset(0, 0, 0);
 
-  if (unified_assembled)
+  if (unified_assembled && formation_offset_ready)
   {
     std::lock_guard<std::recursive_mutex> lock(
         target_mutex_);
