@@ -100,9 +100,23 @@ void BeetleUnifiedController::initialize(
   motor_num_per_module_ = robot_model_->getRotorNum();
   rosParamInit();
   rotor_coef_ = gimbal_dof_ + 1;
+  if (online_payload_enabled_) {
+    online_payload_status_pub_ = nh_.advertise<std_msgs::Float64MultiArray>(
+        "unified_control/online_payload_status", 5, false);
+    online_payload_sub_ = nh_.subscribe("/assembly/online_payload_update", 10,
+        &BeetleUnifiedController::onlinePayloadCallback, this);
+  }
 
   int max_modules = navigator_->getMaxModuleNum();
   std::string my_name = navigator_->getMyName();
+  if (spinal_observer_input_) {
+    for (int i : {1, 3}) {
+      const std::string topic = "/" + my_name + std::to_string(i) + "/pwm_observer_thrust";
+      spinal_final_thrust_subs_[i] = nh_.subscribe<std_msgs::Float32MultiArray>(topic, 2,
+          boost::function<void(const std_msgs::Float32MultiArrayConstPtr&)>(
+              [this, i](const std_msgs::Float32MultiArrayConstPtr& msg) { spinalFinalThrustCallback(msg, i); }));
+    }
+  }
   int my_id = navigator_->getMyID();
   for (int i = 1; i <= max_modules; i++) {
     std::string ns = std::string("/") + my_name + std::to_string(i);
@@ -155,6 +169,32 @@ void BeetleUnifiedController::initialize(
 void BeetleUnifiedController::rosParamInit()
 {
   ros::NodeHandle control_nh(nh_, "controller");
+  control_nh.param<bool>("spinal_observer_input", spinal_observer_input_, false);
+  control_nh.param<double>("spinal_observer_timeout", spinal_observer_timeout_, 0.30);
+  if (!std::isfinite(spinal_observer_timeout_) || spinal_observer_timeout_ < 0.12 || spinal_observer_timeout_ > 0.50) {
+    ROS_ERROR("[SpinalObserver] invalid timeout; using 0.30 s");
+    spinal_observer_timeout_ = 0.30;
+  }
+  ros::NodeHandle payload_nh(control_nh, "online_payload_update");
+  payload_nh.param<bool>("enabled", online_payload_enabled_, false);
+  payload_nh.param<double>("min_mass", online_payload_min_mass_, 0.20);
+  payload_nh.param<double>("max_mass", online_payload_max_mass_, 0.75);
+  payload_nh.param<double>("max_abs_x", online_payload_max_x_, 0.15);
+  payload_nh.param<double>("max_abs_y", online_payload_max_y_, 0.15);
+  payload_nh.param<double>("payload_z", online_payload_z_, 0.0);
+  payload_nh.param<double>("ramp_seconds", online_payload_ramp_, 4.0);
+  payload_nh.param<int>("steps", online_payload_steps_, 20);
+  if (!(std::isfinite(online_payload_min_mass_) && online_payload_min_mass_ > 0.0 &&
+        std::isfinite(online_payload_max_mass_) && online_payload_max_mass_ >= online_payload_min_mass_ &&
+        online_payload_max_mass_ <= 2.0 &&
+        std::isfinite(online_payload_max_x_) && online_payload_max_x_ > 0.0 && online_payload_max_x_ <= 0.15 &&
+        std::isfinite(online_payload_max_y_) && online_payload_max_y_ > 0.0 && online_payload_max_y_ <= 0.15 &&
+        std::isfinite(online_payload_z_) && std::abs(online_payload_z_) <= 0.20 &&
+        std::isfinite(online_payload_ramp_) && online_payload_ramp_ >= 4.0 && online_payload_ramp_ <= 20.0 &&
+        online_payload_steps_ >= 20 && online_payload_steps_ <= 100)) {
+    ROS_ERROR("[OnlinePayload] invalid config: disabling online update");
+    online_payload_enabled_ = false;
+  }
   control_nh.param<double>("formation_cog_correction_x",formation_cog_correction_.x(), 0.0);
   control_nh.param<double>("formation_cog_correction_y",formation_cog_correction_.y(), 0.0);
   control_nh.param<double>("formation_cog_correction_z",formation_cog_correction_.z(), 0.0);
@@ -350,6 +390,15 @@ bool BeetleUnifiedController::getModuleModelDescriptor(int module_id,
     return false;
   }
   model = it->second;
+  if (module_id == 2 && model.is_passive && online_payload_mass_ > 0.0) {
+    // Point payload relative to nominal Box CoG; parallel-axis theorem.
+    const double nominal_mass = model.mass;
+    const double total_mass = nominal_mass + online_payload_mass_;
+    const double mu = nominal_mass * online_payload_mass_ / total_mass;
+    const Eigen::Vector3d& p = online_payload_point_;
+    model.inertia += mu * (p.squaredNorm() * Eigen::Matrix3d::Identity() - p * p.transpose());
+    model.mass = total_mass;
+  }
   return true;
 }
 
@@ -491,9 +540,24 @@ bool BeetleUnifiedController::getCachedModuleOffsetFromLeader(
   auto it = cached_module_offsets_from_leader_.find(module_id);
   if (it != cached_module_offsets_from_leader_.end()) {
     offset = it->second;
-    return true;
+  } else if (!lookupModuleOffsetFromLeader(module_id, offset)) {
+    return false;
   }
-  return lookupModuleOffsetFromLeader(module_id, offset);
+  // Cached TF is the NOMINAL Box CoG. Shift the model, never the physical TF.
+  Eigen::Vector3d shift = Eigen::Vector3d::Zero();
+  if (module_id == 2) {
+    std::lock_guard<std::mutex> lock(module_model_mutex_);
+    auto box = module_models_.find(2);
+    if (box != module_models_.end() && box->second.is_passive && online_payload_mass_ > 0.0) {
+      shift = online_payload_mass_ / (box->second.mass + online_payload_mass_) * online_payload_point_;
+    }
+  }
+  if (shift.squaredNorm() > 0.0) {
+    Eigen::Matrix3d R;
+    if (!getCachedModuleRotationFromLeader(module_id, R)) return false;
+    offset += R * shift;
+  }
+  return offset.allFinite();
 }
 
 std::vector<Eigen::MatrixXd> BeetleUnifiedController::buildRotorMask() const
@@ -567,6 +631,148 @@ std::vector<Eigen::MatrixXd> BeetleUnifiedController::buildRotorMask() const
     formation_cog_correction_accepted_pub_.publish(accepted);
 }
   
+
+// Wire format: [phase (1 prepare / 2 commit / 3 cancel), token,
+// start ROS time (s), added mass, payload xyz from nominal Box CoG, ramp s, steps].
+// A token is unique per estimator process. No latched command is used.
+void BeetleUnifiedController::onlinePayloadCallback(
+    const std_msgs::Float64MultiArrayConstPtr& msg)
+{
+  if (!online_payload_enabled_ || msg->data.size() != 9) return;
+  for (double v : msg->data) if (!std::isfinite(v)) return;
+  const auto& d = msg->data;
+  if ((d[0] != 1.0 && d[0] != 2.0 && d[0] != 3.0) || d[1] <= 0.0) return;
+  std::lock_guard<std::mutex> lock(online_payload_request_mutex_);
+  if (online_payload_requests_.size() >= 16) online_payload_requests_.erase(online_payload_requests_.begin());
+  online_payload_requests_.push_back(d);
+}
+
+void BeetleUnifiedController::publishOnlinePayloadStatus(bool ready, double now)
+{
+  if (online_payload_last_status_ >= 0.0 && now - online_payload_last_status_ < 0.10) return;
+  online_payload_last_status_ = now;
+  std_msgs::Float64MultiArray msg;
+  // ready, token, commit ACK, fraction, effective formation mass, finished.
+  msg.data = {ready ? 1.0 : 0.0, online_payload_token_,
+              online_payload_committed_ ? 1.0 : 0.0,
+              static_cast<double>(online_payload_step_) / online_payload_steps_,
+              formation_mass_, online_payload_finished_ ? 1.0 : 0.0};
+  online_payload_status_pub_.publish(msg);
+}
+
+bool BeetleUnifiedController::advanceOnlinePayloadModel(bool ready, bool in_hover)
+{
+  if (!online_payload_enabled_) return false;
+  const double now = ros::Time::now().toSec();
+  auto ids = navigator_->getAssemblyIds();
+  std::sort(ids.begin(), ids.end());
+  const int id = navigator_->getMyID();
+  const bool correct_assembly = navigator_->getLeaderID() == 1 &&
+      (id == 1 || id == 3) && ids == std::vector<int>{1, 2, 3};
+  ModuleModelDescriptor box;
+  const bool have_box = getModuleModelDescriptor(2, box) && box.is_passive;
+  ready = ready && in_hover && correct_assembly && have_box &&
+          formation_mass_ > 0.0 && !online_payload_finished_;
+  // PC-side allocation margin only; spinal PD and real PWM are not included.
+  if (ready) {
+    const double limit = getAllocationThrustLimit();
+    const auto commands = getModuleCommands();
+    ready = std::isfinite(limit) && limit > 0.0;
+    for (int active_id : {1, 3}) {
+      const auto it = commands.find(active_id);
+      if (it == commands.end() || it->second.full_thrusts.size() != static_cast<size_t>(motor_num_per_module_)) {
+        ready = false;
+        break;
+      }
+      for (float thrust : it->second.full_thrusts) {
+        if (!std::isfinite(thrust) || thrust < 0.0 || thrust > 0.80 * limit) ready = false;
+      }
+    }
+  }
+  std::vector<std::vector<double>> requests;
+  {
+    std::lock_guard<std::mutex> lock(online_payload_request_mutex_);
+    requests.swap(online_payload_requests_);
+  }
+  for (const auto& d : requests) {
+    if (online_payload_finished_) break;
+    if (d[0] == 3.0 && d[1] == online_payload_token_ && online_payload_step_ == 0) {
+      online_payload_committed_ = false;
+      online_payload_finished_ = true;
+      ROS_WARN("[OnlinePayload] cancelled before application");
+      continue;
+    }
+    if (d[0] == 1.0 && online_payload_token_ == 0.0 && ready) {
+      const bool valid = d[2] > now + 0.5 && d[2] < now + 8.0 &&
+          d[3] >= online_payload_min_mass_ && d[3] <= online_payload_max_mass_ &&
+          std::abs(d[4]) <= online_payload_max_x_ &&
+          std::abs(d[5]) <= online_payload_max_y_ &&
+          std::abs(d[6] - online_payload_z_) < 1e-6 &&
+          std::abs(d[7] - online_payload_ramp_) < 1e-6 &&
+          d[8] == online_payload_steps_;
+      if (!valid) continue;
+      online_payload_token_ = d[1];
+      online_payload_start_ = d[2];
+      online_payload_target_mass_ = d[3];
+      online_payload_target_point_ = Eigen::Vector3d(d[4], d[5], d[6]);
+      ROS_INFO("[OnlinePayload] prepared token=%.0f dm=%.4f", d[1], d[3]);
+    } else if (d[0] == 2.0 && online_payload_token_ != 0.0 &&
+               d[1] == online_payload_token_ && d[2] == online_payload_start_ &&
+               now < online_payload_start_ && ready) {
+      online_payload_committed_ = true;
+    }
+  }
+  if (online_payload_token_ != 0.0 && !online_payload_finished_) {
+    if (!in_hover || !correct_assembly || !have_box) {
+      // Never revert a partly applied payload in flight. Hold its last value.
+      online_payload_finished_ = true;
+      online_payload_committed_ = false;
+      ROS_ERROR("[OnlinePayload] transition stopped: hover/assembly lost; holding applied model");
+    } else if (now >= online_payload_start_) {
+      if (!online_payload_committed_) {
+        online_payload_finished_ = true;
+        ROS_WARN("[OnlinePayload] prepare expired without commit");
+      } else {
+        const double progress = (now - online_payload_start_) / online_payload_ramp_;
+        const int next_step = std::min(online_payload_steps_,
+            std::max(0, static_cast<int>(std::floor(std::min(1.0, progress) * online_payload_steps_))));
+        if (next_step > online_payload_step_) {
+          // Do not skip increments on an overrun. Slow down rather than jump.
+          online_payload_previous_step_ = online_payload_step_;
+          ++online_payload_step_;
+          {
+            std::lock_guard<std::mutex> lock(module_model_mutex_);
+            online_payload_mass_ = online_payload_target_mass_ * online_payload_step_ / online_payload_steps_;
+            online_payload_point_ = online_payload_target_point_;
+            ++module_model_revision_;
+          }
+          if (online_payload_step_ == online_payload_steps_) {
+            online_payload_finished_ = true;
+            ROS_INFO("[OnlinePayload] final increment staged");
+          }
+          // Status is sent on the next control cycle, after geometry succeeds.
+          return true;
+        }
+      }
+    }
+  }
+  publishOnlinePayloadStatus(ready && !online_payload_finished_, now);
+  return false;
+}
+
+void BeetleUnifiedController::rollbackOnlinePayloadStep()
+{
+  online_payload_step_ = online_payload_previous_step_;
+  {
+    std::lock_guard<std::mutex> lock(module_model_mutex_);
+    online_payload_mass_ = online_payload_target_mass_ * online_payload_step_ / online_payload_steps_;
+    ++module_model_revision_;
+  }
+  online_payload_finished_ = true;
+  online_payload_committed_ = false;
+  ROS_ERROR("[OnlinePayload] geometry update failed; restoring previous payload increment");
+}
+
 bool BeetleUnifiedController::updateFormationGeometry()
 {
   if (use_external_formation_model_) {
@@ -681,6 +887,13 @@ if (!ids_changed && formation_mass_ > 0.0 &&
     return false;
   }
   const Eigen::Vector3d nominal_cog = weighted_cog_offset / formation_mass_;
+  // Fixed baseline correction represents the first moment of the original
+  // assembly. After adding mass, scale it by M_original / M_updated.
+  if (std::find(assembled_ids.begin(), assembled_ids.end(), 2) != assembled_ids.end()) {
+    std::lock_guard<std::mutex> lock(module_model_mutex_);
+    if (online_payload_mass_ > 0.0)
+      correction *= (formation_mass_ - online_payload_mass_) / formation_mass_;
+  }
   formation_cog_offset_ = nominal_cog + correction;
   formation_inertia_ = computeFormationInertia(assembled_ids, formation_cog_offset_);
   //add
@@ -821,6 +1034,7 @@ bool BeetleUnifiedController::computeUnifiedAllocation(
     return false;
   }
   
+  spinal_allocation_ids_ = active_ids;
   // Pseudoinverse
   integrated_map_inv_ = aerial_robot_model::pseudoinverse(integrated_map_);
 
@@ -2847,6 +3061,83 @@ for (int i = 0; i < rows_per_module; i++) {
         local_inv(i, 2) * 1000);
 }
   return true;
+}
+
+
+void BeetleUnifiedController::spinalFinalThrustCallback(
+    const std_msgs::Float32MultiArrayConstPtr& msg, int id)
+{
+  std::lock_guard<std::mutex> lock(spinal_final_thrust_mutex_);
+  spinal_final_thrust_.erase(id);
+  if (!msg || msg->data.size() != static_cast<size_t>(2 * motor_num_per_module_)) return;
+  for (size_t i = 0; i < msg->data.size(); i += 2) {
+    if (!std::isfinite(msg->data[i]) || msg->data[i] < 0.0 ||
+        !std::isfinite(msg->data[i+1]) || std::abs(msg->data[i+1]) > M_PI) return;
+  }
+  spinal_final_thrust_[id] = std::make_pair(ros::Time::now(),
+      std::vector<double>(msg->data.begin(), msg->data.end()));
+}
+
+bool BeetleUnifiedController::copySpinalComponents(
+    const std::vector<int>& ids, Eigen::VectorXd& components) const
+{
+  if (gimbal_dof_ != 1 || rotor_coef_ != 2 || ids.size() != 2) return false;
+  auto sorted = ids;
+  std::sort(sorted.begin(), sorted.end());
+  if (sorted != std::vector<int>{1,3}) return false;
+  const ros::Time now = ros::Time::now();
+  std::lock_guard<std::mutex> lock(spinal_final_thrust_mutex_);
+  components.resize(ids.size() * 2 * motor_num_per_module_);
+  int col = 0;
+  for (int id : ids) {
+    auto it = spinal_final_thrust_.find(id);
+    if (it == spinal_final_thrust_.end()) return false;
+    const double age = (now - it->second.first).toSec();
+    if (age < 0.0 || age > spinal_observer_timeout_ ||
+        it->second.second.size() != static_cast<size_t>(2 * motor_num_per_module_)) return false;
+    const auto& data = it->second.second;
+    for (int r = 0; r < motor_num_per_module_; ++r) {
+      const double f = data[2*r], angle = data[2*r+1];
+      // Spinal computes angle = atan2(-fx, fz). Invert that convention.
+      components(col++) = -f * std::sin(angle);
+      components(col++) =  f * std::cos(angle);
+    }
+  }
+  // Require both telemetry packets reasonably close in time (10 Hz publisher).
+  if (std::abs((spinal_final_thrust_.at(1).first - spinal_final_thrust_.at(3).first).toSec()) > spinal_observer_timeout_) return false;
+  return components.allFinite();
+}
+
+bool BeetleUnifiedController::spinalObserverInputReady() const
+{
+  if (!spinal_observer_input_) return true;
+  auto ids = navigator_->getAssemblyIds();
+  std::sort(ids.begin(), ids.end());
+  if (navigator_->getLeaderID() != 1 || ids != std::vector<int>{1,2,3}) return false;
+  ModuleModelDescriptor box;
+  if (!getModuleModelDescriptor(2, box) || !box.is_passive) return false;
+  Eigen::VectorXd f;
+  return copySpinalComponents({1,3}, f);
+}
+
+bool BeetleUnifiedController::getObserverWrenchCog(Eigen::VectorXd& wrench) const
+{
+  if (!spinal_observer_input_) {
+    wrench = getAllocatedWrenchCog();
+    return wrench.size() == 6 && wrench.allFinite();
+  }
+  std::lock_guard<std::mutex> lock(allocation_mutex_);
+  Eigen::VectorXd f;
+  if (!copySpinalComponents(spinal_allocation_ids_, f) ||
+      integrated_map_.rows() != 6 || integrated_map_.cols() != f.size() ||
+      formation_mass_ <= 0.0) return false;
+  const Eigen::VectorXd acc = integrated_map_ * f;
+  const Eigen::Matrix3d inertia_cog = allocation_cog_from_body_ * formation_inertia_ *
+      allocation_cog_from_body_.transpose();
+  wrench.resize(6);
+  wrench.head(3) = formation_mass_ * acc.head(3);
+  wrench.tail(3) = inertia_cog * acc.tail(3);
+  return wrench.allFinite();
 }
 
 Eigen::VectorXd BeetleUnifiedController::getAllocatedWrenchCog() const

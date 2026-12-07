@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """ROS 1: estimate added payload mass, location, and box CoM shift.
 
-This is a read-only diagnostic node. It never changes controller commands.
+Read-only by default. Optional YAML-gated one-shot payload model update.
 
 The formation controller publishes model_error_estimate as:
   data[0] = unmodeled mass dm = -F_ext_z/g                   [kg]
@@ -25,6 +25,9 @@ CoG axes. Z position is NOT inferred from level-hover gravity moments.
 """
 
 import math
+import collections
+import statistics
+import threading
 from tf.transformations import euler_from_quaternion
 import rospy
 import rostopic
@@ -93,6 +96,9 @@ class MassEstimationNode:
         self.box_cog_shift_pub = rospy.Publisher(
             '/mass_estimation/box_cog_shift_xy', Float64MultiArray, queue_size=20)
 
+        self.observer_total_mass_pub = rospy.Publisher(
+            '/mass_estimation/observer_total_mass', Float64, queue_size=20)
+        self.setup_online_payload()
         self.tf_buffer = tf2_ros.Buffer(cache_time=rospy.Duration(10.0))
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer)
 
@@ -109,6 +115,176 @@ class MassEstimationNode:
                       self.model_mass, self.box_model_mass, self.i_baseline)
         rospy.loginfo('Position reference frame: %s (nominal formation CoG reconstructed '
                       'from module CoG TF and nominal masses)', self.leader_frame)
+
+
+    def setup_online_payload(self):
+        prefix = '/beetle1/controller/online_payload_update/'
+        get = lambda name, default: rospy.get_param(prefix + name, default)
+        self.online_enabled = bool(get('enabled', False))
+        self.online_lock = threading.Lock()
+        self.online_status = {}
+        self.online_samples = collections.deque()
+        self.online_ready_since = None
+        self.online_request = None
+        self.online_phase = 0
+        self.online_done = False
+        self.online_applied_seen = False
+        if not self.online_enabled:
+            return
+        if not rospy.get_param('/beetle3/controller/online_payload_update/enabled', False):
+            rospy.logerr('Online payload disabled: beetle3 YAML is not enabled')
+            self.online_enabled = False
+            return
+        if not all(math.isfinite(v) for v in (self.tau_x_baseline, self.tau_y_baseline)) or (
+                get('require_explicit_torque_bias', True) and not all(
+                rospy.has_param(k) for k in ('~tau_x_baseline', '~tau_y_baseline'))):
+            rospy.logerr('Online payload requires explicit calibrated ~tau_x_baseline and ~tau_y_baseline')
+            self.online_enabled = False
+            return
+        self.online_min = float(get('min_mass', 0.20))
+        self.online_max = float(get('max_mass', 0.75))
+        self.online_xmax = float(get('max_abs_x', 0.15))
+        self.online_ymax = float(get('max_abs_y', 0.15))
+        self.online_z = float(get('payload_z', 0.0))
+        self.online_ramp = float(get('ramp_seconds', 4.0))
+        self.online_steps = int(get('steps', 20))
+        self.online_settle = float(get('settle_seconds', 40.0))
+        self.online_window = float(get('window_seconds', 10.0))
+        self.online_mass_std = float(get('mass_std_max', 0.05))
+        self.online_xy_std = float(get('xy_std_max', 0.010))
+        self.online_max_fxy = float(get('max_horizontal_force', 2.0))
+        self.online_max_tz = float(get('max_yaw_moment', 0.3))
+        values = (self.online_min, self.online_max, self.online_xmax, self.online_ymax,
+                  self.online_z, self.online_ramp, self.online_settle, self.online_window,
+                  self.online_mass_std, self.online_xy_std, self.online_max_fxy, self.online_max_tz)
+        if not all(math.isfinite(v) for v in values) or not (
+                0 < self.online_min <= self.online_max <= 2.0 and
+                0 < self.online_xmax <= 0.15 and 0 < self.online_ymax <= 0.15 and
+                abs(self.online_z) <= 0.20 and 4 <= self.online_ramp <= 20 and
+                20 <= self.online_steps <= 100 and self.online_settle >= 40 and
+                self.online_window >= 10 and min(values[-4:]) > 0):
+            rospy.logerr('Online payload disabled: invalid/unsafe config range')
+            self.online_enabled = False
+            return
+        # No latched update message: a stale command must not reapply on restart.
+        self.online_pub = rospy.Publisher('/assembly/online_payload_update', Float64MultiArray,
+                                          queue_size=10, latch=False)
+        self.online_subs = [rospy.Subscriber(
+            '/beetle%d/unified_control/online_payload_status' % i, Float64MultiArray,
+            self.on_online_status, callback_args=i, queue_size=5) for i in (1, 3)]
+        self.online_timer = rospy.Timer(rospy.Duration(0.10), self.on_online_timer)
+        rospy.logwarn('Online payload ENABLED: one positive point payload per controller process')
+
+    def on_online_status(self, msg, module_id):
+        if len(msg.data) != 6 or not all(math.isfinite(v) for v in msg.data):
+            return
+        with self.online_lock:
+            self.online_status[module_id] = (rospy.Time.now().to_sec(), tuple(msg.data))
+
+    def online_fresh_status(self, now):
+        result = []
+        for i in (1, 3):
+            entry = self.online_status.get(i)
+            if entry is None or not 0 <= now - entry[0] < 0.5:
+                return None
+            result.append(entry[1])
+        return result
+
+    def online_sample(self, dm, x, y, raw, box_cog, box_root):
+        if not self.online_enabled or len(raw) < 10:
+            return
+        now = rospy.Time.now().to_sec()
+        with self.online_lock:
+            if self.online_done or self.online_request is not None:
+                return
+            status = self.online_fresh_status(now)
+            # This implementation assumes original Box CoG == Box root, as in
+            # the checked-in BoxPassiveModel.yaml. Reject other configurations.
+            good = (status is not None and all(s[0] == 1 and s[1] == 0 and s[3] == 0
+                    and abs(s[4] - self.model_mass) < 0.01 for s in status) and
+                    math.sqrt(sum((a-b)**2 for a,b in zip(box_cog, box_root))) < 0.005 and
+                    self.online_min <= dm <= self.online_max and
+                    abs(x) <= self.online_xmax and abs(y) <= self.online_ymax and
+                    math.hypot(float(raw[3]), float(raw[4])) <= self.online_max_fxy and
+                    abs(float(raw[5])) <= self.online_max_tz)
+            if not good:
+                self.online_samples.clear()
+                return
+            if self.online_ready_since is None or now - self.online_ready_since < self.online_settle:
+                self.online_samples.clear()
+                return
+            if self.online_samples and now - self.online_samples[-1][0] > 0.5:
+                self.online_samples.clear()
+            self.online_samples.append((now, dm, x, y))
+            while self.online_samples and now - self.online_samples[0][0] > self.online_window:
+                self.online_samples.popleft()
+            if len(self.online_samples) < 20 or now - self.online_samples[0][0] < self.online_window - 0.25:
+                return
+            cols = list(zip(*self.online_samples))[1:]
+            std = [statistics.pstdev(c) for c in cols]
+            if std[0] > self.online_mass_std or max(std[1:]) > self.online_xy_std:
+                return
+            # Also reject drift between the first and second half of the window.
+            half = len(self.online_samples) // 2
+            if any(abs(statistics.mean(c[:half]) - statistics.mean(c[half:])) > lim
+                   for c, lim in zip(cols, (self.online_mass_std, self.online_xy_std, self.online_xy_std))):
+                return
+            mass, px, py = (statistics.mean(c) for c in cols)
+            token = float(rospy.Time.now().to_nsec() // 1000)
+            start = now + 3.0
+            self.online_request = [1.0, token, start, mass, px, py, self.online_z,
+                                   self.online_ramp, float(self.online_steps)]
+            self.online_phase = 1
+            rospy.logwarn('Online payload converged: dm=%.4f kg, Box xy=(%.4f, %.4f) m; preparing both modules', mass, px, py)
+
+    def on_online_timer(self, _event):
+        now = rospy.Time.now().to_sec()
+        with self.online_lock:
+            if self.online_done:
+                return
+            status = self.online_fresh_status(now)
+            if self.online_request is None:
+                if status is not None and all(s[0] == 1 and s[1] == 0 and s[3] == 0 for s in status):
+                    if self.online_ready_since is None:
+                        self.online_ready_since = now
+                else:
+                    self.online_ready_since = None
+                    self.online_samples.clear()
+                return
+            req = self.online_request
+            token, start = req[1:3]
+            both_prepared = status is not None and all(s[1] == token and s[0] == 1 for s in status)
+            both_committed = status is not None and all(s[1] == token and s[2] == 1 for s in status)
+            if self.online_phase in (1, 2):
+                if now >= start - 0.5:
+                    if both_committed and both_prepared:
+                        self.online_phase = 4
+                        rospy.logwarn('Online payload: both commit ACKs received; application starts at %.3f', start)
+                    else:
+                        self.online_phase = 3
+                        rospy.logerr('Online payload: no matching ACKs; sending cancellation')
+                elif self.online_phase == 1 and both_prepared:
+                    self.online_phase = 2
+                elif self.online_phase == 2 and not both_prepared:
+                    self.online_phase = 3
+            if self.online_phase in (1, 2, 3):
+                data = list(req)
+                data[0] = float(self.online_phase)
+                self.online_pub.publish(Float64MultiArray(data=data))
+                if self.online_phase == 3 and now >= start:
+                    self.online_done = True
+                return
+            if self.online_phase == 4:
+                # Acknowledgements reduce, but cannot eliminate, distributed
+                # commit failure. Never try a second automatic model update.
+                if status is not None and all(s[1] == token and s[3] >= 1.0 and s[5] == 1
+                                               and abs(s[4] - self.model_mass - req[3]) < 0.01 for s in status):
+                    self.online_done = True
+                    self.online_applied_seen = True
+                    rospy.logwarn('Online payload applied on BOTH modules: total mass %.4f kg', self.model_mass + req[3])
+                elif now > start + self.online_ramp + 5.0:
+                    self.online_done = True
+                    rospy.logerr('Online payload transition not confirmed on both modules; land and inspect status')
 
     def on_pid(self, msg):
         try:
@@ -159,6 +335,10 @@ class MassEstimationNode:
         if not all(math.isfinite(x) for x in (dm, dx_form, dy_form, reported_model_mass)):
             return
         self.observer_mass_pub.publish(Float64(data=dm))
+        self.observer_total_mass_pub.publish(Float64(data=reported_model_mass + dm))
+        # After committing a new model, dm is a RESIDUAL, not a second payload.
+        if self.online_enabled and self.online_request is not None and abs(reported_model_mass - self.model_mass) > 0.01:
+            return
         if abs(reported_model_mass - self.model_mass) > 0.01:
             rospy.logwarn_throttle(
                 5.0, 'Model-mass mismatch: node=%.5f, controller=%.5f',
@@ -252,6 +432,7 @@ class MassEstimationNode:
         self.publish_xy(self.box_root_formation_pub, box_G_x, box_G_y)
         self.publish_xy(self.payload_box_pub, weight_box_x, weight_box_y)
         self.publish_xy(self.box_cog_shift_pub, box_shift_x, box_shift_y)
+        self.online_sample(dm, weight_box_x, weight_box_y, msg.data, box_cog, box_root)
 
         rospy.loginfo_throttle(
             2.0, 'dm=%+.3f kg | weight/G_model=(%+.2f,%+.2f) mm | '

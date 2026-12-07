@@ -41,6 +41,7 @@ namespace OsqpEigen { class Solver; }
 #include <geometry_msgs/WrenchStamped.h>
 #include <std_msgs/Float32.h>
 #include <std_msgs/Float32MultiArray.h>
+#include <std_msgs/Float64MultiArray.h>
 #include <std_msgs/UInt8.h>
 #include <tf/LinearMath/Vector3.h>
 
@@ -169,6 +170,14 @@ public:
 
   /** @brief Update formation CoG offset and inertia from current TF. */
   bool updateFormationGeometry();
+  // Called ONLY by the outer control loop, once per cycle. Subscriber merely
+  // queues requests. A true return means the effective payload mass changed.
+  bool advanceOnlinePayloadModel(bool ready, bool in_hover);
+  void rollbackOnlinePayloadStep();
+  bool onlinePayloadUpdating() const {
+    return online_payload_committed_ && !online_payload_finished_;
+  }
+  bool onlinePayloadEnabled() const { return online_payload_enabled_; }
   void resetFormationGeometry()
   {
     cached_assembled_ids_.clear();
@@ -265,6 +274,9 @@ public:
    *         Returns zero vector if allocation has not been computed yet.
    */
   Eigen::VectorXd getAllocatedWrenchCog() const;
+  bool spinalObserverInputReady() const;
+  bool getObserverWrenchCog(Eigen::VectorXd& wrench) const;
+  bool spinalObserverEnabled() const { return spinal_observer_input_; }
   bool getAllocatedModuleWrenchCog(int module_id, Eigen::VectorXd& allocated) const;
   //add
   bool getModuleRotationFromLeader(int module_id,Eigen::Matrix3d& rotation) const;
@@ -309,7 +321,43 @@ private:
   uint64_t cached_module_model_revision_;
   std::map<int, ModuleModelDescriptor> module_models_;
   mutable std::mutex module_model_mutex_;
+  // Nominal ModuleModel and TF remain unchanged; applied payload is a separate
+  // point-mass augmentation, protected by module_model_mutex_.
+  double online_payload_mass_ = 0.0;
+  Eigen::Vector3d online_payload_point_ = Eigen::Vector3d::Zero();
+  bool online_payload_enabled_ = false;
+  double online_payload_min_mass_ = 0.20;
+  double online_payload_max_mass_ = 0.75;  // default remains conservative; configured max <= 2.0
+  double online_payload_max_x_ = 0.15;
+  double online_payload_max_y_ = 0.15;
+  double online_payload_z_ = 0.0;
+  double online_payload_ramp_ = 4.0;
+  int online_payload_steps_ = 20;
+  // Remaining transition state is owned by the outer control thread.
+  double online_payload_token_ = 0.0;
+  double online_payload_start_ = 0.0;
+  double online_payload_target_mass_ = 0.0;
+  Eigen::Vector3d online_payload_target_point_ = Eigen::Vector3d::Zero();
+  bool online_payload_committed_ = false;
+  bool online_payload_finished_ = false;
+  int online_payload_step_ = 0;
+  int online_payload_previous_step_ = 0;
+  double online_payload_last_status_ = -1.0;
+  ros::Subscriber online_payload_sub_;
+  ros::Publisher online_payload_status_pub_;
+  std::mutex online_payload_request_mutex_;
+  std::vector<std::vector<double>> online_payload_requests_;
+  void onlinePayloadCallback(const std_msgs::Float64MultiArrayConstPtr& msg);
+  void publishOnlinePayloadStatus(bool ready, double now);
   mutable std::mutex allocation_mutex_;
+  bool spinal_observer_input_ = false;
+  double spinal_observer_timeout_ = 0.30;
+  std::map<int, ros::Subscriber> spinal_final_thrust_subs_;
+  mutable std::mutex spinal_final_thrust_mutex_;
+  std::map<int, std::pair<ros::Time, std::vector<double>>> spinal_final_thrust_;
+  std::vector<int> spinal_allocation_ids_;
+  void spinalFinalThrustCallback(const std_msgs::Float32MultiArrayConstPtr& msg, int id);
+  bool copySpinalComponents(const std::vector<int>& ids, Eigen::VectorXd& components) const;
 
   // Allocation matrices
   // integrated_map_ maps actuator coordinates to acceleration in the virtual

@@ -3186,10 +3186,80 @@ namespace aerial_robot_control
 
     // --- Formation geometry: each module computes locally ---
     markUnifiedDebugStage("formation_geometry_enter");
-    if (!unified_controller_->updateFormationGeometry()) {
-      ROS_ERROR_THROTTLE(
-			 1.0,
-			 "[UnifiedCtrl] Formation geometry update failed");
+    const double payload_old_mass = unified_controller_->getFormationMass();
+    const Eigen::Vector3d payload_old_cog = unified_controller_->getFormationCogOffset();
+    const Eigen::Matrix3d payload_old_inertia = unified_controller_->getFormationInertia();
+    bool payload_model_step = false;
+    if (unified_controller_->onlinePayloadEnabled()) {
+      double body_roll, body_pitch, body_yaw;
+      baselink_rot.getRPY(body_roll, body_pitch, body_yaw);
+      bool task_active = false;
+      {
+        std::lock_guard<std::mutex> lock(unified_wrench_state_mutex_);
+        const double age = ros::Time::now().toSec() - formation_desired_wrench_timestamp_;
+        task_active = formation_desired_wrench_timestamp_ > 0.0 &&
+            (desired_wrench_timeout_ <= 0.0 || age <= desired_wrench_timeout_) &&
+            formation_desired_wrench_.norm() > 1e-3;
+      }
+      if (!is_leader && unified_reference_snapshot_fresh &&
+          unified_reference_desired_wrench_snapshot.norm() > 1e-3) task_active = true;
+      const bool in_hover = navigator_->getNaviState() == aerial_robot_navigation::HOVER_STATE &&
+                            !navigator_->getForceLandingFlag();
+      const double cmd_age = ros::Time::now().toSec() - last_unified_command_pub_time_;
+      const bool ready = !task_active &&
+          (is_leader || unified_reference_snapshot_fresh) &&
+          last_unified_command_pub_time_ >= 0.0 && cmd_age >= 0.0 && cmd_age < 0.10 &&
+          vel_.length() < 0.12 && omega_.length() < 0.15 &&
+          target_vel_.length() < 0.05 && target_omega_.length() < 0.05 &&
+          std::abs(body_roll) < 0.0873 && std::abs(body_pitch) < 0.0873 &&
+          std::abs(target_baselink_rpy.x()) < 0.05 && std::abs(target_baselink_rpy.y()) < 0.05;
+      payload_model_step = unified_controller_->advanceOnlinePayloadModel(
+          ready && unified_controller_->spinalObserverInputReady(), in_hover);
+    }
+    bool geometry_ok = unified_controller_->updateFormationGeometry();
+    if (!geometry_ok && payload_model_step) {
+      unified_controller_->rollbackOnlinePayloadStep();
+      geometry_ok = unified_controller_->updateFormationGeometry();
+      payload_model_step = false;
+    }
+    if (!geometry_ok) {
+      ROS_ERROR_THROTTLE(1.0, "[UnifiedCtrl] Formation geometry update failed");
+    }
+    // Bumpless transfer for the nominal acceleration-space PID target. The
+    // QP, spinal PD and saturation can still change actual rotor forces.
+    if (geometry_ok && payload_model_step && payload_old_mass > 0.0) {
+      const double new_mass = unified_controller_->getFormationMass();
+      const double ratio = payload_old_mass / new_mass;
+      const tf::Vector3 a_old_world(pid_controllers_.at(X).result(),
+                                   pid_controllers_.at(Y).result(),
+                                   pid_controllers_.at(Z).result());
+      auto set_i_output = [&](int axis, double output) {
+        auto& pid = pid_controllers_.at(axis);
+        const double ki = pid.getIGain();
+        if (ki > 1e-9 && std::isfinite(output)) {
+          const double limit = pid.getLimitI();
+          pid.setErrI(boost::algorithm::clamp(output, -limit, limit) / ki);
+        }
+      };
+      for (const int axis : {X, Y, Z}) {
+        auto& pid = pid_controllers_.at(axis);
+        set_i_output(axis, pid.getITerm() + (ratio - 1.0) * pid.result());
+      }
+      if (is_leader) {
+        const Eigen::Matrix3d D = robot_model_->getCogDesireOrientation<Eigen::Matrix3d>();
+        const Eigen::Matrix3d I_old = D * payload_old_inertia * D.transpose();
+        const Eigen::Matrix3d I_new = D * unified_controller_->getFormationInertia() * D.transpose();
+        const Eigen::Vector3d dr = D * (unified_controller_->getFormationCogOffset() - payload_old_cog);
+        const tf::Vector3 f_old_tf = cog_rot.inverse() * a_old_world * payload_old_mass;
+        const Eigen::Vector3d f_old(f_old_tf.x(), f_old_tf.y(), f_old_tf.z());
+        const Eigen::Vector3d alpha_old(pid_controllers_.at(ROLL).getITerm(),
+                                        pid_controllers_.at(PITCH).getITerm(), 0.0);
+        const Eigen::Vector3d tau_new = I_old * alpha_old - dr.cross(f_old);
+        const Eigen::Vector3d alpha_new = I_new.ldlt().solve(tau_new);
+        set_i_output(ROLL, alpha_new.x());
+        set_i_output(PITCH, alpha_new.y());
+      }
+      ROS_INFO("[OnlinePayload] model mass %.4f -> %.4f kg", payload_old_mass, new_mass);
     }
     markUnifiedDebugStage("formation_geometry_ready");
     // Detect geometry changes (e.g., peer ModuleModel late-arrival flipping the
@@ -3511,7 +3581,15 @@ ROS_WARN_THROTTLE(
         observer_feedback_vel_xy <= unified_external_wrench_feedback_settle_vel_ &&
         std::abs(observer_feedback_vel_err.z()) <=
             unified_external_wrench_feedback_settle_vel_;
-    const bool observer_feedback_base_ready =
+    const bool spinal_input_ready = unified_controller_->spinalObserverInputReady();
+    if (is_leader && !spinal_input_ready && formation_observer_) {
+      formation_observer_->reset();
+      unified_external_wrench_feedback_bias_ready_ = false;
+      unified_external_wrench_feedback_bias_samples_ = 0;
+      unified_external_wrench_feedback_bias_.setZero();
+      ROS_WARN_THROTTLE(2.0, "[SpinalObserver] missing/stale/clipped PWM-derived thrust; observer paused");
+    }
+    const bool observer_feedback_base_ready = spinal_input_ready &&
         is_leader &&
         unified_external_wrench_feedback_ &&
         unified_external_wrench_feedback_gain_ > 0.0 &&
@@ -3560,7 +3638,9 @@ ROS_WARN_THROTTLE(
     // asymmetry, thrust-curve mismatch, ...). Uses the LIVE observer output
     // (not the frozen feedback bias): the observer torque channel needs
     // ~30-40 s after takeoff to converge, so read this topic once it settles.
-    if (is_leader && unified_controller_ &&
+    if (is_leader && unified_controller_ && spinal_input_ready &&
+        !unified_controller_->onlinePayloadUpdating() &&
+        !payload_model_step &&
         formation_observer_ && formation_observer_->isActive() &&
         formation_observer_->isInitialized()) {
       const Eigen::VectorXd est = formation_observer_->getEstExternalWrench6D();
@@ -3661,7 +3741,15 @@ ROS_WARN_THROTTLE(
             observer_feedback_wrench_cmd(4), observer_feedback_wrench_cmd(5));
       }
     }
-
+    if (unified_controller_->onlinePayloadUpdating() ||
+	payload_model_step) {
+      observer_feedback_wrench_cmd.setZero();
+      observer_feedback_wrench_weights_cmd.setZero();
+    }
+    if (!spinal_input_ready || unified_controller_->onlinePayloadUpdating() || payload_model_step) {
+      observer_feedback_wrench_cmd.setZero();
+      observer_feedback_wrench_weights_cmd.setZero();
+    }
     markUnifiedDebugStage("position_pid_enter");
     switch (navigator_->getXyControlMode()) {
       case aerial_robot_navigation::POS_CONTROL_MODE:
@@ -3909,7 +3997,8 @@ ROS_WARN_THROTTLE(
                                 observer_feedback_wrench_weights_cmd,
                                 yaw_pid_raw);
         markUnifiedDebugStage("reference_pub_exit");
-        if (formation_observer_ && formation_observer_->isActive()) {
+        if (formation_observer_ && formation_observer_->isActive() &&
+            !unified_controller_->onlinePayloadUpdating() && !payload_model_step) {
           markUnifiedDebugStage("formation_observer_enter");
           Eigen::Matrix3d cog_rot_eigen;
           tf::matrixTFToEigen(uav_rot, cog_rot_eigen);
@@ -3945,13 +4034,20 @@ ROS_WARN_THROTTLE(
                   observer_cog_from_body *
                   unified_controller_->getFormationInertia() *
                   observer_cog_from_body.transpose();
-              const Eigen::VectorXd allocated_wrench_cog =
-                  unified_controller_->getAllocatedWrenchCog();
-              formation_observer_->update(
-                  unified_controller_->getFormationMass(),
-                  formation_inertia_cog,
-                  cog_rot_eigen, vel_formation_w, omega_cog,
-                  allocated_wrench_cog, du);
+              Eigen::VectorXd observer_wrench_cog;
+              if (unified_controller_->getObserverWrenchCog(observer_wrench_cog)) {
+                formation_observer_->update(
+                    unified_controller_->getFormationMass(),
+                    formation_inertia_cog,
+                    cog_rot_eigen, vel_formation_w, omega_cog,
+                    observer_wrench_cog, du);
+              } else {
+                // No PC-QP fallback in Spinal mode: mixing inputs causes a false residual.
+                formation_observer_->reset();
+                unified_external_wrench_feedback_bias_ready_ = false;
+                unified_external_wrench_feedback_bias_samples_ = 0;
+                unified_external_wrench_feedback_bias_.setZero();
+              }
             }
           }
           markUnifiedDebugStage("formation_observer_exit");

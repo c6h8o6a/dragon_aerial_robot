@@ -125,3 +125,8 @@ if(CATKIN_ENABLE_TESTING)
       ${catkin_LIBRARIES} ${OsqpEigen_LIBRARIES})
   endif()
 endif()
+
+catkin_install_python(PROGRAMS
+  script/pwm_observer_bridge.py
+  DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
+)

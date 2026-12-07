@@ -1,7 +1,29 @@
 aerial_robot_control_name: aerial_robot_control/beetle_controller
 
 controller:
-  formation_cog_correction_x: 0.04246
+  # Observer input: PWM-derived thrust + measured gimbal angle (real and Gazebo).
+  # Missing, saturated or stale telemetry disables the observer input (no QP fallback).
+  spinal_observer_input: true
+  spinal_observer_timeout: 0.30  # seconds, ROS receipt time
+  # Experimental one-shot online payload identification. Both active robots
+  # MUST have identical settings. Leave OFF for ordinary flights.
+  online_payload_update:
+    enabled: true
+    min_mass: 0.20                # kg, positive additional payload only
+    max_mass: 2.0  # kg: simulation bound; not verified lift limit
+    max_abs_x: 0.15               # m, from nominal Box CoG
+    max_abs_y: 0.15               # m
+    payload_z: 0.0                # m, assumed/known; not observable in level hover
+    ramp_seconds: 4.0
+    steps: 20
+    settle_seconds: 40.0          # continuous quiet-hover readiness
+    window_seconds: 10.0
+    mass_std_max: 0.05            # kg
+    xy_std_max: 0.010             # m
+    require_explicit_torque_bias: true
+    max_horizontal_force: 2.0    # N, reject non-gravity residuals
+    max_yaw_moment: 0.3          # Nm
+  formation_cog_correction_x: 0.0
   formation_cog_correction_y: 0.0
   formation_cog_correction_z: 0.0
   torque_allocation_matrix_inv_pub_interval: 0.05
@@ -20,7 +42,7 @@ controller:
   unified_reference_timeout: 0.8       # follower force-lands if leader reference is stale in flight [s]
   unified_peer_stall_guard: true       # leader force-lands if an assembled peer heartbeat is stale
   unified_peer_heartbeat_timeout: 0.8
-  unified_external_wrench_feedback: true
+  unified_external_wrench_feedback: false
   unified_external_wrench_feedback_gain: 0.2
   unified_external_wrench_feedback_task_weight: 0.05  # LF-style soft task-space disturbance rejection
   unified_external_wrench_feedback_settle_pos: 0.08   # [m/rad], learn observer bias only near hover equilibrium
