@@ -1,4 +1,4 @@
-// -*- mode: c++ -*-
+g// -*- mode: c++ -*-
 
 #include <beetle/beetle_navigation.h>
 #include <aerial_robot_control/util/joy_parser.h>
@@ -914,7 +914,7 @@ void BeetleNavigator::update()
        getModuleState() == FOLLOWER);
 
   // Module CoG -> Assembly CoG offset in world frame
- Eigen::Vector3d formation_offset;
+ Eigen::Vector3d formation_offset = Eigen::Vector3d::Zero();;
  const bool formation_offset_ready =
     getUnifiedFormationOffsetBody(formation_offset);
 
@@ -953,7 +953,7 @@ void BeetleNavigator::update()
   // Updates target position and target yaw
   GimbalrotorNavigator::update();
 
-  if (unified_assembled)
+  if (unified_assembled && formation_offset_ready)
   {
     std::lock_guard<std::recursive_mutex> lock(
         target_mutex_);
