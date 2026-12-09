@@ -25,6 +25,7 @@ CoG axes. Z position is NOT inferred from level-hover gravity moments.
 """
 
 import math
+import time
 import collections
 import statistics
 import threading
@@ -129,7 +130,10 @@ def start_integrated_pwm_bridge():
 
         def on_voltage(self, msg):
             with self.lock:
-                self.voltage = (rospy.Time.now(), float(msg.data))
+                self.voltage = (
+                    time.monotonic(),
+                    float(msg.data)
+                )
 
         def on_sim_voltage(self, msg):
             now = rospy.Time.now()
@@ -140,33 +144,81 @@ def start_integrated_pwm_bridge():
 
         def on_joint(self, msg):
             names = dict(zip(msg.name, msg.position))
-            a = [names.get('gimbal%d' % i, math.nan) for i in range(1, 5)]
-            if not all(math.isfinite(x) for x in a):
-                return  # partial unrelated JointState, previous valid sample ages out
-            now = rospy.Time.now()
-            stamp = msg.header.stamp if msg.header.stamp != rospy.Time() else now
-            with self.lock:
-                self.angle = (stamp, a)
+            a = [names.get('gimbal%d' % i, math.nan)
+                 for i in range(1, 5)]
 
-        def on_pwm(self, msg):
-            now = rospy.Time.now()
+            if not all(math.isfinite(x) for x in a):
+                return
+
             with self.lock:
-                a, v, change = self.angle, self.voltage, self.sim_change
+                now = rospy.Time.now()
+
+                stamp = (
+                    msg.header.stamp
+                    if msg.header.stamp != rospy.Time()
+                    else now
+                )
+
+                self.angle = (stamp, a, time.monotonic())
+        def on_pwm(self, msg):
+            with self.lock:
+                now = rospy.Time.now()
+                now_mono = time.monotonic()
+
+                a, v, change = (
+                    self.angle,
+                    self.voltage,
+                    self.sim_change
+                )
+
             result = []
+
             try:
-                if a is None or v is None or not 0 <= (now-a[0]).to_sec() <= angle_age:
-                    raise ValueError('stale/missing measured joints or voltage')
+                if a is None or v is None:
+                    raise ValueError('missing joints or voltage')
+
+                header_age = (now - a[0]).to_sec()
+
                 if sim:
-                    # Spinal recomputes its voltage factor every 500 ms.
+                    if not 0 <= header_age <= angle_age:
+                        raise ValueError('stale simulation joints')
+
                     if change is None or (now-change).to_sec() < 0.65:
                         raise ValueError('simulation voltage settling')
-                elif not 0 <= (now-v[0]).to_sec() <= voltage_age:
-                    raise ValueError('stale battery voltage')
-                result = reconstruct(list(msg.motor_value), a[1], v[1], self.refs,
-                                     self.min_us, self.max_us, self.min_thrust)
+
+                else:
+                    receipt_age = now_mono - a[2]
+
+                    if not 0 <= receipt_age <= angle_age:
+                        raise ValueError(
+                            'stale joints: %.3f s' % receipt_age
+                        )
+
+                    if not -0.05 <= header_age <= angle_age:
+                        raise ValueError(
+                            'joint clock error: %.3f s' % header_age
+                        )
+
+                    if not 0 <= now_mono-v[0] <= voltage_age:
+                        raise ValueError('stale battery voltage')
+
+                result = reconstruct(
+                    list(msg.motor_value),
+                    a[1],
+                    v[1],
+                    self.refs,
+                    self.min_us,
+                    self.max_us,
+                    self.min_thrust
+                )
+
             except (ValueError, TypeError, KeyError, ZeroDivisionError) as e:
-                rospy.logwarn_throttle(2.0, self.ns + ': ' + str(e))
+                rospy.logwarn_throttle(
+                    2.0, self.ns + ': ' + str(e)
+                )
+
             self.pub.publish(Float32MultiArray(data=result))
+
 
     import rosgraph
     publishers, _, _ = rosgraph.Master(rospy.get_name()).getSystemState()
