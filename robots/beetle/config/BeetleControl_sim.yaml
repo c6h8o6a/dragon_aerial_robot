@@ -8,7 +8,7 @@ controller:
   # Experimental one-shot online payload identification. Both active robots
   # MUST have identical settings. Leave OFF for ordinary flights.
   online_payload_update:
-    enabled: true
+    enabled: false
     min_mass: 0.20                # kg, positive additional payload only
     max_mass: 2.0  # kg: simulation bound; not verified lift limit
     max_abs_x: 0.15               # m, from nominal Box CoG

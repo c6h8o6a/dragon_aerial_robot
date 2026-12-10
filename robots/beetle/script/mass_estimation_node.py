@@ -230,6 +230,187 @@ def start_integrated_pwm_bridge():
     return modules
 
 
+PC_SPINAL_COMPONENT_COUNT = 8  # 4 physical rotors, (horizontal, vertical)
+PC_SPINAL_PID_FIELDS = ('roll_p', 'roll_i', 'roll_d', 'pitch_p',
+                       'pitch_i', 'pitch_d', 'yaw_d')
+
+
+def reconstruct_pc_spinal(base, pid, yaw_pi, min_thrust=0.0, max_thrust=None):
+    """Pre-saturation PC+Spinal target, not measured thrust. Output [N, rad] pairs."""
+    n = PC_SPINAL_COMPONENT_COUNT
+    if len(base) != n or len(pid) != n or len(yaw_pi) != n:
+        raise ValueError('expected eight vectoring components')
+    if any(len(row) != len(PC_SPINAL_PID_FIELDS) for row in pid):
+        raise ValueError('unexpected PID layout')
+    components = [float(b) + 0.001 * sum(row) + float(y)
+                  for b, row, y in zip(base, pid, yaw_pi)]
+    if not all(math.isfinite(v) for v in components):
+        raise ValueError('nonfinite thrust')
+    out = []
+    for i in range(0, n, 2):
+        h, z = components[i:i+2]
+        thrust = math.hypot(h, z)
+        if z <= 0 or thrust <= min_thrust + 0.05:
+            raise ValueError('idle/reverse/minimum thrust target')
+        if max_thrust is not None and thrust >= max_thrust:
+            raise ValueError('target above evaluation bound')
+        out.extend((thrust, math.atan2(-h, z)))
+    return out
+
+
+def pc_spinal_yaw_pi(command, yaw_d_milli, matrix_z_milli):
+    """Spinal uses the largest positive mapped yaw-D gain as denominator."""
+    if len(matrix_z_milli) != PC_SPINAL_COMPONENT_COUNT:
+        raise ValueError('expected eight allocation rows')
+    if not math.isfinite(command):
+        raise ValueError('nonfinite yaw command')
+    gains = [float(z)*0.001*float(yaw_d_milli)*0.001
+             for z in matrix_z_milli]
+    if not all(math.isfinite(v) for v in gains):
+        raise ValueError('nonfinite yaw gains')
+    peak = max(gains)
+    if peak <= 1e-6:
+        return [0.0] * PC_SPINAL_COMPONENT_COUNT
+    return [command * v / peak for v in gains]
+
+
+def start_integrated_pc_spinal_bridge():
+    """Reconstruct from existing ROS telemetry; no MCU or actuator writes."""
+    import rosgraph
+    from spinal.msg import FourAxisCommand, RollPitchYawTerms, TorqueAllocationMatrixInv
+
+    sim = bool(rospy.get_param('/use_sim_time', False))
+    clock = (lambda: rospy.Time.now().to_sec()) if sim else time.monotonic
+    max_age = float(rospy.get_param('~pc_spinal_max_age', 0.20))
+    if not 0 < max_age <= 0.30:
+        raise ValueError('pc_spinal_max_age must be in (0, 0.30] seconds')
+    bound = rospy.get_param('~pc_spinal_max_target_thrust', None)
+    if bound is not None:
+        bound = float(bound)
+        if not math.isfinite(bound) or bound <= 0:
+            raise ValueError('invalid pc_spinal_max_target_thrust')
+
+    # Existing C++ subscriber retains the historical PWM topic name.
+    topics = ['/beetle%d/pwm_observer_thrust' % i for i in (1, 3)]
+    publishers, _, _ = rosgraph.Master(rospy.get_name()).getSystemState()
+    for topic, nodes in publishers:
+        if topic in topics and nodes:
+            raise RuntimeError('Stop the other observer bridge first: %s %s' %
+                               (topic, nodes))
+
+    class Module:
+        def __init__(self, module_id):
+            self.ns = '/beetle%d' % module_id
+            self.lock = threading.Lock()
+            self.gain = None
+            self.matrix = None
+            self.command = None
+            self.min_thrust = float(rospy.get_param(
+                self.ns + '/motor_info/min_thrust', 0.0))
+            if not math.isfinite(self.min_thrust) or self.min_thrust < 0:
+                raise ValueError(self.ns + ': invalid min_thrust')
+            self.pub = rospy.Publisher(
+                self.ns + '/pwm_observer_thrust', Float32MultiArray, queue_size=1)
+            self.subs = [
+                rospy.Subscriber(self.ns + '/rpy/gain', RollPitchYawTerms,
+                                 self.on_gain, queue_size=1),
+                rospy.Subscriber(self.ns + '/torque_allocation_matrix_inv',
+                                 TorqueAllocationMatrixInv, self.on_matrix, queue_size=1),
+                rospy.Subscriber(self.ns + '/four_axes/command', FourAxisCommand,
+                                 self.on_command, queue_size=1),
+                rospy.Subscriber(self.ns + '/rpy/pid', RollPitchYawTerms,
+                                 self.on_pid, queue_size=1),
+            ]
+
+        def on_gain(self, msg):
+            # Unified cascade sends one torque-level gain row. Do not guess
+            # from an unrelated independent-mode per-component gain packet.
+            with self.lock:
+                self.gain = msg.motors[0].yaw_d if len(msg.motors) == 1 else None
+                if self.gain is None:
+                    self.command = None
+
+        def on_matrix(self, msg):
+            with self.lock:
+                if len(msg.rows) != PC_SPINAL_COMPONENT_COUNT:
+                    self.matrix = None
+                    self.command = None
+                else:
+                    self.matrix = (clock(), tuple(row.z for row in msg.rows))
+
+        def on_command(self, msg):
+            with self.lock:
+                now = clock()
+                self.command = None
+                try:
+                    if self.gain is None or self.matrix is None:
+                        raise ValueError('waiting for unified cascade gain/allocation matrix')
+                    if not 0 <= now - self.matrix[0] <= max_age:
+                        raise ValueError('stale allocation matrix')
+                    base = tuple(msg.base_thrust)
+                    if len(base) != PC_SPINAL_COMPONENT_COUNT or len(msg.angles) != 3:
+                        raise ValueError('unexpected PC command dimensions')
+                    if not all(math.isfinite(v) for v in base):
+                        raise ValueError('nonfinite PC command')
+                    # Snapshot yaw mapping when PC command arrives, as Spinal does.
+                    yaw = pc_spinal_yaw_pi(float(msg.angles[2]), self.gain,
+                                           self.matrix[1])
+                    self.command = (now, base, yaw)
+                except (ValueError, TypeError) as exc:
+                    rospy.logwarn_throttle(2.0, self.ns + ': ' + str(exc))
+
+        def on_pid(self, msg):
+            with self.lock:
+                now = clock()
+                command = self.command
+                matrix = self.matrix
+                result = []
+                try:
+                    if command is None or not 0 <= now - command[0] <= max_age:
+                        raise ValueError('stale/missing PC command or cascade gain')
+                    if matrix is None or not 0 <= now - matrix[0] <= max_age:
+                        raise ValueError('stale/missing allocation matrix')
+                    pid = [[getattr(row, field) for field in PC_SPINAL_PID_FIELDS]
+                           for row in msg.motors]
+                    result = reconstruct_pc_spinal(command[1], pid, command[2],
+                                                   self.min_thrust, bound)
+                except (ValueError, TypeError, AttributeError) as exc:
+                    rospy.logwarn_throttle(2.0, self.ns + ': ' + str(exc))
+                # Empty array invalidates input; C++ timeout handles silence.
+                self.pub.publish(Float32MultiArray(data=result))
+
+    modules = [Module(i) for i in (1, 3)]
+    rospy.logwarn('Integrated PC+Spinal target bridge active (approximation; '
+                  'no gyro/saturation or actual servo-angle reconstruction)')
+    return modules
+
+
+def select_observer_thrust_source():
+    """Respect the controller's startup input mode; reject incompatible modes."""
+    flags = [bool(rospy.get_param('/beetle%d/controller/spinal_observer_input' % i, False))
+             for i in (1, 3)]
+    if flags[0] != flags[1]:
+        raise RuntimeError('BEETLE1 and BEETLE3 spinal_observer_input must match')
+    source = rospy.get_param('~observer_thrust_source', 'pc_spinal' if flags[0] else 'qp')
+    if source not in ('pc_spinal', 'pwm', 'qp'):
+        raise ValueError('observer_thrust_source must be pc_spinal, pwm or qp')
+    if (source != 'qp') != flags[0]:
+        raise RuntimeError('Selected source requires matching controller spinal_observer_input '
+                           '(true for pc_spinal/pwm; false for qp), restart controllers')
+    if source == 'pc_spinal':
+        # This reconstructed target omits saturation, gyro and actual angle
+        # dynamics. Initially restrict it to read-only estimation experiments.
+        for i in (1, 3):
+            prefix = '/beetle%d/controller/' % i
+            if rospy.get_param(prefix + 'unified_external_wrench_feedback', True):
+                raise RuntimeError('PC+Spinal evaluation requires external wrench '
+                                   'feedback OFF on both controllers; restart controllers')
+            if rospy.get_param(prefix + 'online_payload_update/enabled', False):
+                raise RuntimeError('PC+Spinal evaluation requires online payload update '
+                                   'OFF on both controllers; restart controllers')
+    return source
+
+
 class MassEstimationNode:
     def __init__(self):
         self.model_mass = float(rospy.get_param('~model_mass', 8.882586))
@@ -306,17 +487,23 @@ class MassEstimationNode:
             '/mass_estimation/position_status', Float64MultiArray, queue_size=10, latch=True)
         self.saved_candidate = None
         self.saved_applied = None
+        self.observer_thrust_source = select_observer_thrust_source()
         self.setup_online_payload()
         self.tf_buffer = tf2_ros.Buffer(cache_time=rospy.Duration(10.0))
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer)
 
-        # Start the bridge before waiting for any observer/flight data. Both
-        # message types are fixed in this repository; no blocking type lookup.
-        pwm_flags = [bool(rospy.get_param('/beetle%d/controller/spinal_observer_input' % i, False))
-                     for i in (1, 3)]
-        if pwm_flags[0] != pwm_flags[1]:
-            raise RuntimeError('BEETLE1 and BEETLE3 spinal_observer_input must match')
-        self.pwm_modules = start_integrated_pwm_bridge() if pwm_flags[0] else []
+        # Only one input producer may publish to the existing C++ topic.
+        if self.observer_thrust_source == 'pc_spinal':
+            self.observer_modules = start_integrated_pc_spinal_bridge()
+        elif self.observer_thrust_source == 'pwm':
+            self.observer_modules = start_integrated_pwm_bridge()
+        else:
+            self.observer_modules = []
+        from std_msgs.msg import String
+        self.thrust_source_pub = rospy.Publisher(
+            '/mass_estimation/observer_thrust_source', String, queue_size=1, latch=True)
+        self.thrust_source_pub.publish(String(data=self.observer_thrust_source))
+        rospy.loginfo('Observer thrust source: %s', self.observer_thrust_source)
         self.pid_sub = rospy.Subscriber(PID_TOPIC, PoseControlPid, self.on_pid, queue_size=10)
         self.observer_sub = rospy.Subscriber(OBSERVER_TOPIC, Float32MultiArray,
                                              self.on_observer, queue_size=5)
