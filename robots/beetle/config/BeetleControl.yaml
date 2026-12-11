@@ -213,8 +213,8 @@ controller:
     limit_d: 20.0
 
   unified_xy:
-    p_gain: 2.0 #10.0
-    i_gain: 0.15
+    p_gain: 1.5 #10.0
+    i_gain: 0.05
     d_gain: 2.0 #5.0      # B: 4→5, add damping for low-frequency assembly XY hover oscillation
     err_d_lpf_cutoff_freq: 1.5  # A: 3.5→1.5 Hz, 抑制 1-3Hz 速度估计噪声放大成 target_pitch 抖动
     limit_sum: 8.0
