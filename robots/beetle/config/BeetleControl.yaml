@@ -24,7 +24,7 @@ controller:
     max_horizontal_force: 2.0    # N, reject non-gravity residuals
     max_yaw_moment: 0.3          # Nm
   formation_cog_correction_x: 0.04246
-  formation_cog_correction_y: 0.0
+  formation_cog_correction_y: 0.003
   formation_cog_correction_z: 0.0
   torque_allocation_matrix_inv_pub_interval: 0.05
   wrench_allocation_matrix_pub_interval: 0.1
