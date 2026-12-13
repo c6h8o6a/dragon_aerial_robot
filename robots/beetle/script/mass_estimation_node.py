@@ -413,12 +413,12 @@ def select_observer_thrust_source():
 
 class MassEstimationNode:
     def __init__(self):
-        self.model_mass = float(rospy.get_param('~model_mass', 8.882586))
+        self.model_mass = float(rospy.get_param('~model_mass', 8.0))
         self.gravity = float(rospy.get_param('~gravity', 9.797))
         self.i_baseline = float(rospy.get_param('~i_baseline', 0.0))
         self.box_model_mass = float(rospy.get_param('~box_model_mass', 1.5))
-        self.beetle1_mass = float(rospy.get_param('~beetle1_mass', 3.6912934))
-        self.beetle3_mass = float(rospy.get_param('~beetle3_mass', 3.6912934))
+        self.beetle1_mass = float(rospy.get_param('~beetle1_mass', 3.25))
+        self.beetle3_mass = float(rospy.get_param('~beetle3_mass', 3.25))
         self.min_payload_mass = float(rospy.get_param('~min_payload_mass', 0.20))
         # Use a nonblocking TF lookup; never stall the 40 Hz observer callback.
         self.tf_max_age = float(rospy.get_param('~tf_max_age', 0.30))
