@@ -4,24 +4,12 @@
 
 Read-only by default. Optional YAML-gated one-shot payload model update.
 
-The formation controller publishes model_error_estimate as:
-  data[0] = unmodeled mass dm = -F_ext_z/g                   [kg]
-  data[1] = formation CoM shift dx = tau_ext_y/(M_true*g)   [m]
-  data[2] = formation CoM shift dy = -tau_ext_x/(M_true*g)  [m]
-  data[6] = modeled formation mass M_model                  [kg]
-
-Those formulas assume a near-level, quiet hover and gravity-dominated residuals.
-The unknown payload position in the *modeled formation CoG* frame is:
-  r_payload/G_model_xy = (M_model + dm)/dm * [dx, dy].
-
-We recover the modeled formation CoG from the nominal mass-weighted module
-CoG TF positions, then subtract the box root position. The SDF supplied by the
-user puts the nominal 1.5-kg box CoG at box/root, so:
-  r_payload/box_root_xy = r_payload/G_model_xy - r_box_root/G_model_xy
-  delta_box_CoG_xy = dm/(box_model_mass + dm) * r_payload/box_root_xy
-
-All published XY values are in metres, approximately along the leader virtual
-CoG axes. Z position is NOT inferred from level-hover gravity moments.
+Use the filtered assembly_cog WrenchStamped directly in near-level hover.
+The leader's unstamped model_error_estimate supplies only mass and CoG metadata.
+Raw observer mass topics are unchanged. Corrected topics and payload geometry
+use dm = -Fz / gravity - ~mass_bias (kg, default 0). Positive bias subtracts
+an overestimate. Torque baselines are separate, in N m.
+Formation positions use leader CoG axes. Box positions use box-root axes.
 """
 
 import math
@@ -32,11 +20,13 @@ import threading
 from tf.transformations import euler_from_quaternion
 import rospy
 import tf2_ros
+from geometry_msgs.msg import WrenchStamped
 from std_msgs.msg import Float32MultiArray, Float64, Float64MultiArray
 from aerial_robot_msgs.msg import PoseControlPid
 
 PID_TOPIC = '/assemble/debug/pose/pid'
-OBSERVER_TOPIC = '/beetle1/unified_control/model_error_estimate'
+WRENCH_TOPIC = '/assemble/formation_observer/est_ext_wrench'
+MODEL_TOPIC = '/beetle1/unified_control/model_error_estimate'
 
 
 def vec3(transform):
@@ -415,6 +405,13 @@ class MassEstimationNode:
     def __init__(self):
         self.model_mass = float(rospy.get_param('~model_mass', 8.0))
         self.gravity = float(rospy.get_param('~gravity', 9.797))
+        self.mass_bias = float(rospy.get_param('~mass_bias', 0.0))
+        self.observer_max_age = float(rospy.get_param('~observer_max_age', 0.20))
+        if not math.isfinite(self.mass_bias):
+            raise ValueError('mass_bias must be finite (kg)')
+        if not 0 < self.observer_max_age <= 1.0:
+            raise ValueError('observer_max_age must be in (0, 1] seconds')
+        self.model_snapshot = None
         self.i_baseline = float(rospy.get_param('~i_baseline', 0.0))
         self.box_model_mass = float(rospy.get_param('~box_model_mass', 1.5))
         self.beetle1_mass = float(rospy.get_param('~beetle1_mass', 3.25))
@@ -442,7 +439,8 @@ class MassEstimationNode:
         self.tau_y_baseline = float(
             rospy.get_param('~tau_y_baseline', 0.0))
 
-        if self.model_mass <= 0.0 or self.gravity <= 0.0 or self.box_model_mass <= 0.0:
+        if not all(math.isfinite(v) and v > 0 for v in (
+                self.model_mass, self.gravity, self.box_model_mass)):
             raise ValueError('model_mass, gravity, box_model_mass must be positive')
         if min(self.beetle1_mass, self.beetle3_mass) <= 0.0:
             raise ValueError('beetle1_mass and beetle3_mass must be positive')
@@ -461,6 +459,11 @@ class MassEstimationNode:
             '/mass_estimation/i_delta_mass_corrected', Float64, queue_size=20)
         self.observer_mass_pub = rospy.Publisher(
             '/mass_estimation/observer_delta_mass', Float64, queue_size=20)
+
+        self.corrected_mass_pub = rospy.Publisher(
+            '/mass_estimation/observer_delta_mass_corrected', Float64, queue_size=20)
+        self.corrected_total_pub = rospy.Publisher(
+            '/mass_estimation/observer_total_mass_corrected', Float64, queue_size=20)
 
         # XY pair is Float64MultiArray([x_m, y_m]). These are planar estimates.
         self.payload_formation_pub = rospy.Publisher(
@@ -505,8 +508,12 @@ class MassEstimationNode:
         self.thrust_source_pub.publish(String(data=self.observer_thrust_source))
         rospy.loginfo('Observer thrust source: %s', self.observer_thrust_source)
         self.pid_sub = rospy.Subscriber(PID_TOPIC, PoseControlPid, self.on_pid, queue_size=10)
-        self.observer_sub = rospy.Subscriber(OBSERVER_TOPIC, Float32MultiArray,
-                                             self.on_observer, queue_size=5)
+        self.model_sub = rospy.Subscriber(
+            MODEL_TOPIC, Float32MultiArray, self.on_model, queue_size=1)
+        self.observer_sub = rospy.Subscriber(
+            WRENCH_TOPIC, WrenchStamped, self.on_observer, queue_size=1)
+        rospy.loginfo('Direct wrench: %s; corrected dm = -Fz/g - (%+.6f kg)',
+                      WRENCH_TOPIC, self.mass_bias)
         self.record_timer = rospy.Timer(rospy.Duration(1.0), self.republish_payload_record)
         rospy.loginfo('Mass + payload position estimator: model_mass=%.6f kg, '
                       'box_model_mass=%.3f kg, i_baseline=%.6f',
@@ -534,7 +541,7 @@ class MassEstimationNode:
     def position_status(self, code, now):
         # 0=valid; 1=malformed; 2=model changed/residual; 3=model mismatch;
         # 4=torque disabled; 5=nonpositive/small payload; 6=TF missing/stale;
-        # 7=invalid CoG or estimate. Report transitions and once per second.
+        # 7=invalid CoG or estimate; 8=missing/stale model; 9=stale/wrong-frame wrench.
         if (code != self.last_position_status or now < self.last_position_status_time or
                 now - self.last_position_status_time >= 1.0):
             self.position_status_pub.publish(Float64MultiArray(data=[now, float(code)]))
@@ -627,8 +634,8 @@ class MassEstimationNode:
             result.append(entry[1])
         return result
 
-    def online_sample(self, dm, x, y, raw, box_cog, box_root):
-        if not self.online_enabled or len(raw) < 10:
+    def online_sample(self, dm, x, y, wrench, box_cog, box_root):
+        if not self.online_enabled:
             return
         now = rospy.Time.now().to_sec()
         with self.online_lock:
@@ -642,8 +649,8 @@ class MassEstimationNode:
                     math.sqrt(sum((a-b)**2 for a,b in zip(box_cog, box_root))) < 0.005 and
                     self.online_min <= dm <= self.online_max and
                     abs(x) <= self.online_xmax and abs(y) <= self.online_ymax and
-                    math.hypot(float(raw[3]), float(raw[4])) <= self.online_max_fxy and
-                    abs(float(raw[5])) <= self.online_max_tz)
+                    math.hypot(wrench.force.x, wrench.force.y) <= self.online_max_fxy and
+                    abs(wrench.torque.z) <= self.online_max_tz)
             if not good:
                 self.online_samples.clear()
                 return
@@ -778,24 +785,48 @@ class MassEstimationNode:
     def publish_xy(pub, x, y):
         pub.publish(Float64MultiArray(data=[x, y]))
 
+    def on_model(self, msg):
+        # This message has no header. Cache a single immutable snapshot.
+        data = msg.data
+        if (len(data) < 10 or not all(math.isfinite(v) for v in data[6:10])
+                or data[6] <= 0):
+            self.model_snapshot = None
+            return
+        self.current_model_mass = data[6]
+        self.model_snapshot = (rospy.Time.now().to_sec(), data[6], data[7], data[8])
+
     def on_observer(self, msg):
         receipt = rospy.Time.now()
         now = receipt.to_sec()
-        try:
-            dm = float(msg.data[0])
-            dx_form = float(msg.data[1])
-            dy_form = float(msg.data[2])
-            reported_model_mass = float(msg.data[6])
-        except (AttributeError, IndexError, TypeError, ValueError):
-            rospy.logwarn_throttle(5.0, 'Unexpected model_error_estimate layout')
+        stamp = msg.header.stamp.to_sec()
+        if (msg.header.frame_id != 'assembly_cog' or not stamp > 0
+                or not -0.05 <= now - stamp <= self.observer_max_age):
+            rospy.logwarn_throttle(5.0, 'Invalid observer frame or timestamp')
+            self.position_status(9, now)
+            return
+        wrench = msg.wrench
+        f, tau = wrench.force, wrench.torque
+        if not all(math.isfinite(v) for v in (f.x, f.y, f.z, tau.x, tau.y, tau.z)):
             self.position_status(1, now)
             return
-        if not all(math.isfinite(x) for x in (dm, dx_form, dy_form, reported_model_mass)) or reported_model_mass <= 0:
+
+        raw_dm = -f.z / self.gravity
+        dm = raw_dm - self.mass_bias
+        if not math.isfinite(dm):
             self.position_status(1, now)
             return
-        self.current_model_mass = reported_model_mass
-        self.observer_mass_pub.publish(Float64(data=dm))
-        self.observer_total_mass_pub.publish(Float64(data=reported_model_mass + dm))
+        self.observer_mass_pub.publish(Float64(data=raw_dm))
+        self.corrected_mass_pub.publish(Float64(data=dm))
+
+        model = self.model_snapshot
+        if (model is None or not 0 <= now - model[0] <= self.observer_max_age
+                or abs(stamp - model[0]) > self.observer_max_age):
+            rospy.logwarn_throttle(5.0, 'Waiting for fresh controller model mass and CoG')
+            self.position_status(8, now)
+            return
+        _, reported_model_mass, G_model_x, G_model_y = model
+        self.observer_total_mass_pub.publish(Float64(data=reported_model_mass + raw_dm))
+        self.corrected_total_pub.publish(Float64(data=reported_model_mass + dm))
         # After committing a new model, dm is a RESIDUAL, not a second payload.
         if self.online_enabled and self.online_request is not None and abs(reported_model_mass - self.model_mass) > 0.01:
             self.position_status(2, now)
@@ -818,7 +849,7 @@ class MassEstimationNode:
             return
 
         # This is an added-positive-mass experiment, not removal estimation.
-        if dm < self.min_payload_mass:
+        if dm <= 0.0 or dm < self.min_payload_mass:
             rospy.logwarn_throttle(
                 5.0, 'Unmodeled mass %.3f kg is too close to zero for payload-position '
                 'division (positive threshold %.3f kg).', dm, self.min_payload_mass)
@@ -828,26 +859,14 @@ class MassEstimationNode:
             self.position_status(5, now)
             return
 
-        # Formation delta CoM from gravity residual -> added mass location
-        # relative to the MODELED formation CoG (not the true shifted CoG).
-        total_true_mass = reported_model_mass + dm
-        # 結合体オブザーバから推定された外モーメント
-        tau_x = -dy_form * total_true_mass * self.gravity
-        tau_y =  dx_form * total_true_mass * self.gravity
-
-        # おもりを搭載していない状態での残差を除去
-        tau_x_corrected = tau_x - self.tau_x_baseline
-        tau_y_corrected = tau_y - self.tau_y_baseline
+        # The moment and force share the same observer timestamp and origin.
+        tau_x_corrected = tau.x - self.tau_x_baseline
+        tau_y_corrected = tau.y - self.tau_y_baseline
 
         # 追加したおもりの位置を推定
         weight_G_x = tau_y_corrected / (dm * self.gravity)
         weight_G_y = -tau_x_corrected / (dm * self.gravity)
 
-        if len(msg.data) < 10 or not all(math.isfinite(float(v)) for v in msg.data[:10]):
-            self.position_status(7, now)
-            return
-        G_model_x = float(msg.data[7])
-        G_model_y = float(msg.data[8])
         try:
             box_cog, box_root, yaw = self.box_geometry(receipt)
         except (tf2_ros.LookupException, tf2_ros.ConnectivityException,
@@ -887,12 +906,12 @@ class MassEstimationNode:
         self.publish_xy(self.payload_box_pub, weight_box_x, weight_box_y)
         self.publish_xy(self.box_cog_shift_pub, box_shift_x, box_shift_y)
         self.position_status(0, now)
-        # Internal ROS timestamp survives distorted bag receipt timestamps.
-        if now < self.last_position_sample_time or now - self.last_position_sample_time >= 0.10:
+        # Record the source timestamp, not the subscriber receipt time.
+        if stamp < self.last_position_sample_time or stamp - self.last_position_sample_time >= 0.10:
             self.position_sample_pub.publish(Float64MultiArray(data=[
-                now, dm, weight_box_x, weight_box_y, box_shift_x, box_shift_y]))
-            self.last_position_sample_time = now
-        self.online_sample(dm, weight_box_x, weight_box_y, msg.data, box_cog, box_root)
+                stamp, dm, weight_box_x, weight_box_y, box_shift_x, box_shift_y]))
+            self.last_position_sample_time = stamp
+        self.online_sample(dm, weight_box_x, weight_box_y, wrench, box_cog, box_root)
 
         rospy.loginfo_throttle(
             2.0, 'dm=%+.3f kg | weight/G_model=(%+.2f,%+.2f) mm | '
