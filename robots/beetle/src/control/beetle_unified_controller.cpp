@@ -102,8 +102,8 @@ void BeetleUnifiedController::initialize(
   rotor_coef_ = gimbal_dof_ + 1;
   if (online_payload_enabled_) {
     online_payload_status_pub_ = nh_.advertise<std_msgs::Float64MultiArray>(
-        "unified_control/online_payload_status", 5, false);
-    online_payload_sub_ = nh_.subscribe("/assembly/online_payload_update", 10,
+        "unified_control/online_payload_status_v2", 5, false);
+    online_payload_sub_ = nh_.subscribe("/assembly/online_payload_update_v2", 10,
         &BeetleUnifiedController::onlinePayloadCallback, this);
   }
 
@@ -632,16 +632,16 @@ std::vector<Eigen::MatrixXd> BeetleUnifiedController::buildRotorMask() const
 }
   
 
-// Wire format: [phase (1 prepare / 2 commit / 3 cancel), token,
-// start ROS time (s), added mass, payload xyz from nominal Box CoG, ramp s, steps].
+// Wire format: [phase (1 prepare / 2 commit / 3 cancel / 4 release), token,
+// start ROS time (s), added mass, payload xyz from nominal Box CoG, ramp s, steps, send time].
 // A token is unique per estimator process. No latched command is used.
 void BeetleUnifiedController::onlinePayloadCallback(
     const std_msgs::Float64MultiArrayConstPtr& msg)
 {
-  if (!online_payload_enabled_ || msg->data.size() != 9) return;
+  if (!online_payload_enabled_ || msg->data.size() != 10) return;
   for (double v : msg->data) if (!std::isfinite(v)) return;
   const auto& d = msg->data;
-  if ((d[0] != 1.0 && d[0] != 2.0 && d[0] != 3.0) || d[1] <= 0.0) return;
+  if ((d[0] != 1.0 && d[0] != 2.0 && d[0] != 3.0 && d[0] != 4.0) || d[1] <= 0.0) return;
   std::lock_guard<std::mutex> lock(online_payload_request_mutex_);
   if (online_payload_requests_.size() >= 16) online_payload_requests_.erase(online_payload_requests_.begin());
   online_payload_requests_.push_back(d);
@@ -652,11 +652,13 @@ void BeetleUnifiedController::publishOnlinePayloadStatus(bool ready, double now)
   if (online_payload_last_status_ >= 0.0 && now - online_payload_last_status_ < 0.10) return;
   online_payload_last_status_ = now;
   std_msgs::Float64MultiArray msg;
-  // ready, token, commit ACK, fraction, effective formation mass, finished.
+  // ready, token, commit ACK, fraction, effective formation mass, finished, timestamp, box+load.
+  ModuleModelDescriptor nominal_box;
+  const double box_mass = getModuleModelDescriptor(2, nominal_box) ? nominal_box.mass : -1.0;
   msg.data = {ready ? 1.0 : 0.0, online_payload_token_,
               online_payload_committed_ ? 1.0 : 0.0,
               static_cast<double>(online_payload_step_) / online_payload_steps_,
-              formation_mass_, online_payload_finished_ ? 1.0 : 0.0};
+              formation_mass_, online_payload_finished_ ? 1.0 : 0.0, now, box_mass};
   online_payload_status_pub_.publish(msg);
 }
 
@@ -671,7 +673,7 @@ bool BeetleUnifiedController::advanceOnlinePayloadModel(bool ready, bool in_hove
       (id == 1 || id == 3) && ids == std::vector<int>{1, 2, 3};
   ModuleModelDescriptor box;
   const bool have_box = getModuleModelDescriptor(2, box) && box.is_passive;
-  ready = ready && in_hover && correct_assembly && have_box &&
+  ready = ready && spinal_observer_input_ && !use_external_formation_model_ && in_hover && correct_assembly && have_box &&
           formation_mass_ > 0.0 && !online_payload_finished_;
   // PC-side allocation margin only; spinal PD and real PWM are not included.
   if (ready) {
@@ -707,10 +709,11 @@ bool BeetleUnifiedController::advanceOnlinePayloadModel(bool ready, bool in_hove
   }
   for (const auto& d : requests) {
     if (online_payload_finished_) break;
-    if (d[0] == 3.0 && d[1] == online_payload_token_ && online_payload_step_ == 0) {
+    if (d[0] != 3.0 && (now - d[9] > 0.20 || now - d[9] < -0.05)) continue;
+    if (d[0] == 3.0 && d[1] == online_payload_token_ && d[2] == online_payload_start_) {
       online_payload_committed_ = false;
       online_payload_finished_ = true;
-      ROS_WARN("[OnlinePayload] cancelled before application");
+      ROS_WARN("[OnlinePayload] cancelled; holding last applied model");
       continue;
     }
     if (d[0] == 1.0 && online_payload_token_ == 0.0 && ready) {
@@ -727,22 +730,27 @@ bool BeetleUnifiedController::advanceOnlinePayloadModel(bool ready, bool in_hove
       online_payload_target_mass_ = d[3];
       online_payload_target_point_ = Eigen::Vector3d(d[4], d[5], d[6]);
       ROS_INFO("[OnlinePayload] prepared token=%.0f dm=%.4f", d[1], d[3]);
-    } else if (d[0] == 2.0 && online_payload_token_ != 0.0 &&
+    } else if (online_payload_token_ != 0.0 && ready &&
                d[1] == online_payload_token_ && d[2] == online_payload_start_ &&
-               now < online_payload_start_ && ready) {
-      online_payload_committed_ = true;
+               d[3] == online_payload_target_mass_ && d[4] == online_payload_target_point_.x() &&
+               d[5] == online_payload_target_point_.y() && d[6] == online_payload_target_point_.z() &&
+               std::abs(d[7] - online_payload_ramp_) < 1e-6 && d[8] == online_payload_steps_) {
+      if (d[0] == 2.0 && now < online_payload_start_) online_payload_committed_ = true;
+      // Commit alone never authorizes a change. Renew the lease during the ramp.
+      if (d[0] == 4.0 && online_payload_committed_ && now >= online_payload_start_ - 0.6)
+        online_payload_release_ = now;
     }
   }
   if (online_payload_token_ != 0.0 && !online_payload_finished_) {
-    if (!in_hover || !correct_assembly || !have_box) {
+    if (!ready || now < online_payload_release_ || online_payload_start_ - now > 8.0) {
       // Never revert a partly applied payload in flight. Hold its last value.
       online_payload_finished_ = true;
       online_payload_committed_ = false;
-      ROS_ERROR("[OnlinePayload] transition stopped: hover/assembly lost; holding applied model");
+      ROS_ERROR("[OnlinePayload] transition stopped: readiness lost; holding applied model");
     } else if (now >= online_payload_start_) {
-      if (!online_payload_committed_) {
+      if (!online_payload_committed_ || online_payload_release_ < 0.0 || now - online_payload_release_ > 0.35) {
         online_payload_finished_ = true;
-        ROS_WARN("[OnlinePayload] prepare expired without commit");
+        ROS_WARN("[OnlinePayload] commit or heartbeat missing; holding last applied model");
       } else {
         const double progress = (now - online_payload_start_) / online_payload_ramp_;
         const int next_step = std::min(online_payload_steps_,

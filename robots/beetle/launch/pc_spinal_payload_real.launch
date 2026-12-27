@@ -1,0 +1,12 @@
+<launch>
+  <arg name="calibration" default="$(find beetle)/config/PcSpinalPayload_real.yaml"/>
+  <arg name="allow_model_update" default="false"/>
+  <!-- Replaces the existing estimator/bridge. Never launch two producers. -->
+  <node pkg="beetle" type="mass_estimation_node.py" name="mass_estimation_i_vs_observer"
+        clear_params="true" output="screen" respawn="false">
+    <rosparam command="load" file="$(arg calibration)"/>
+    <param name="experiment_mode" value="hardware" type="str"/>
+    <param name="expected_pc_spinal" value="true" type="bool"/>
+    <param name="allow_model_update" type="bool" value="$(arg allow_model_update)"/>
+  </node>
+</launch>

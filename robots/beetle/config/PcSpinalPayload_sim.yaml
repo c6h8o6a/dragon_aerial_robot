@@ -1,0 +1,27 @@
+# Example simulation masses only. Check both module_model messages.
+# Estimator private parameters. Keep confirmation false until calibrated for this mode and measured angles.
+observer_thrust_source: pc_spinal_measured
+calibration_source: unset
+calibration_mode: unset
+pc_spinal_max_age: 0.20
+calibration_confirmed: false
+# Replace all three with unloaded hover averages in assembly_cog.
+mass_bias: 0.0       # kg, mean(-Fz / gravity)
+tau_x_baseline: 0.0  # N m
+tau_y_baseline: 0.0  # N m
+# Box root axes, metres. output = (input - bias) * gain.
+box_bias_x: 0.0
+box_bias_y: 0.0
+box_gain_x: 1.0
+box_gain_y: 1.0
+model_mass: 8.882586
+beetle1_mass: 3.691293
+beetle3_mass: 3.691293
+box_model_mass: 1.5
+gravity: 9.797
+min_payload_mass: 0.20
+observer_max_age: 0.20
+tf_max_age: 0.20
+angle_max_age: 0.20
+voltage_max_age: 1.0
+require_torque_enabled: true

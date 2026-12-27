@@ -3207,7 +3207,7 @@ namespace aerial_robot_control
       const bool in_hover = navigator_->getNaviState() == aerial_robot_navigation::HOVER_STATE &&
                             !navigator_->getForceLandingFlag();
       const double cmd_age = ros::Time::now().toSec() - last_unified_command_pub_time_;
-      const bool ready = !task_active &&
+      const bool ready = !unified_external_wrench_feedback_ && !task_active &&
           (is_leader || unified_reference_snapshot_fresh) &&
           last_unified_command_pub_time_ >= 0.0 && cmd_age >= 0.0 && cmd_age < 0.10 &&
           vel_.length() < 0.12 && omega_.length() < 0.15 &&

@@ -127,6 +127,7 @@ if(CATKIN_ENABLE_TESTING)
 endif()
 
 catkin_install_python(PROGRAMS
+  script/mass_estimation_node.py
   script/pwm_observer_bridge.py
   DESTINATION ${CATKIN_PACKAGE_BIN_DESTINATION}
 )

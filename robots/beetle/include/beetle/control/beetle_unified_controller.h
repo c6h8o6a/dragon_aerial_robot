@@ -175,7 +175,7 @@ public:
   bool advanceOnlinePayloadModel(bool ready, bool in_hover);
   void rollbackOnlinePayloadStep();
   bool onlinePayloadUpdating() const {
-    return online_payload_committed_ && !online_payload_finished_;
+    return online_payload_step_ > 0 && !online_payload_finished_;
   }
   bool onlinePayloadEnabled() const { return online_payload_enabled_; }
   void resetFormationGeometry()
@@ -336,6 +336,7 @@ private:
   // Remaining transition state is owned by the outer control thread.
   double online_payload_token_ = 0.0;
   double online_payload_start_ = 0.0;
+  double online_payload_release_ = -1.0;
   double online_payload_target_mass_ = 0.0;
   Eigen::Vector3d online_payload_target_point_ = Eigen::Vector3d::Zero();
   bool online_payload_committed_ = false;

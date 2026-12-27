@@ -17,10 +17,11 @@ import time
 import collections
 import statistics
 import threading
+from std_srvs.srv import SetBool, SetBoolResponse
 from tf.transformations import euler_from_quaternion
 import rospy
 import tf2_ros
-from geometry_msgs.msg import WrenchStamped
+from geometry_msgs.msg import WrenchStamped, PoseStamped
 from std_msgs.msg import Float32MultiArray, Float64, Float64MultiArray
 from aerial_robot_msgs.msg import PoseControlPid
 
@@ -137,7 +138,9 @@ def start_integrated_pwm_bridge():
             a = [names.get('gimbal%d' % i, math.nan)
                  for i in range(1, 5)]
 
-            if not all(math.isfinite(x) for x in a):
+            if not all(math.isfinite(x) for x in a) or (not sim and msg.header.stamp == rospy.Time()):
+                with self.lock:
+                    self.angle = None
                 return
 
             with self.lock:
@@ -264,7 +267,59 @@ def pc_spinal_yaw_pi(command, yaw_d_milli, matrix_z_milli):
     return [command * v / peak for v in gains]
 
 
-def start_integrated_pc_spinal_bridge():
+class RotorTelemetry:
+    """Use the existing PC+Spinal magnitude with independent joint/PWM gates.
+
+    Called only with the module lock held. Joint stamps use ROS time, receipt
+    times use the bridge clock (simulated ROS time or real monotonic time).
+    """
+    def __init__(self, cfg, max_age):
+        self.lo = 2000.0 * float(cfg['min_pwm'])
+        self.hi = 2000.0 * float(cfg['max_pwm'])
+        if not 0 < self.lo + 2 < self.hi <= 2000 or self.lo <= 0:
+            raise ValueError('invalid motor PWM bounds')
+        self.age = max_age
+        self.joint = self.pwm = self.output = None
+        self.inhibit_until = -1.0
+        self.names = ['gimbal%d' % i for i in range(1, 5)]
+
+    def joints(self, msg, now, ros_now):
+        stamp = msg.header.stamp.to_sec()
+        prev, self.joint = self.joint, None
+        if (stamp <= 0 or not -0.05 <= ros_now - stamp <= self.age or
+                (prev and stamp < prev[1]) or len(msg.name) != len(msg.position)
+                or any(msg.name.count(k) != 1 for k in self.names)):
+            return False
+        values = [msg.position[msg.name.index(k)] for k in self.names]
+        if not all(math.isfinite(a) and abs(a) <= math.pi for a in values):
+            return False
+        self.joint = (now, stamp, values)
+        return True
+
+    def pulses(self, values, now):
+        self.pwm = None
+        if (len(values) not in (4, 8) or any(values[4:]) or
+                not all(self.lo + 1 < v < self.hi - 1 for v in values[:4])):
+            return False
+        self.pwm = now
+        return True
+
+    def fresh(self, now, ros_now):
+        return (self.joint is not None and self.pwm is not None and
+                0 <= now - self.joint[0] <= self.age and
+                -0.05 <= ros_now - self.joint[1] <= self.age and
+                0 <= now - self.pwm <= self.age)
+
+    def fuse(self, targets, now, ros_now):
+        if not self.fresh(now, ros_now):
+            raise ValueError('missing/stale joints or missing/stale/clipped PWM')
+        out = list(targets)
+        out[1::2] = self.joint[2]
+        self.output = now
+        return out
+
+
+def start_integrated_pc_spinal_bridge(measured=False):
     """Reconstruct from existing ROS telemetry; no MCU or actuator writes."""
     import rosgraph
     from spinal.msg import FourAxisCommand, RollPitchYawTerms, TorqueAllocationMatrixInv
@@ -280,6 +335,9 @@ def start_integrated_pc_spinal_bridge():
         if not math.isfinite(bound) or bound <= 0:
             raise ValueError('invalid pc_spinal_max_target_thrust')
 
+    if measured:
+        from sensor_msgs.msg import JointState
+        from spinal.msg import Pwms
     # Existing C++ subscriber retains the historical PWM topic name.
     topics = ['/beetle%d/pwm_observer_thrust' % i for i in (1, 3)]
     publishers, _, _ = rosgraph.Master(rospy.get_name()).getSystemState()
@@ -292,6 +350,12 @@ def start_integrated_pc_spinal_bridge():
         def __init__(self, module_id):
             self.ns = '/beetle%d' % module_id
             self.lock = threading.Lock()
+            self.guard = None
+            if measured:
+                motor_cfg = rospy.get_param(self.ns + '/motor_info')
+                self.guard = RotorTelemetry(motor_cfg, max_age)
+                if 'min_thrust' not in motor_cfg:
+                    raise ValueError(self.ns + ': missing motor_info/min_thrust')
             self.gain = None
             self.matrix = None
             self.command = None
@@ -311,6 +375,36 @@ def start_integrated_pc_spinal_bridge():
                 rospy.Subscriber(self.ns + '/rpy/pid', RollPitchYawTerms,
                                  self.on_pid, queue_size=1),
             ]
+
+            if measured:
+                self.subs.extend([
+                    rospy.Subscriber(self.ns + '/joint_states', JointState, self.on_angles, queue_size=1),
+                    rospy.Subscriber(self.ns + '/motor_pwms', Pwms, self.on_pulses, queue_size=1)])
+
+        def invalidate(self, why):
+            self.guard.output = None
+            self.guard.inhibit_until = clock() + 0.35
+            self.pub.publish(Float32MultiArray(data=[]))
+            rospy.logwarn_throttle(2.0, self.ns + ': ' + why)
+
+        def on_angles(self, msg):
+            with self.lock:
+                if not self.guard.joints(msg, clock(), rospy.Time.now().to_sec()):
+                    self.invalidate('invalid joint feedback')
+
+        def on_pulses(self, msg):
+            with self.lock:
+                if not self.guard.pulses(msg.motor_value, clock()):
+                    self.invalidate('idle, saturated or invalid PWM')
+
+        def healthy(self):
+            with self.lock:
+                now = clock()
+                return (now >= self.guard.inhibit_until and self.guard.output is not None and
+                        0 <= now - self.guard.output <= max_age and
+                        self.guard.fresh(now, rospy.Time.now().to_sec()) and
+                        self.command is not None and 0 <= now - self.command[0] <= max_age and
+                        self.matrix is not None and 0 <= now - self.matrix[0] <= max_age)
 
         def on_gain(self, msg):
             # Unified cascade sends one torque-level gain row. Do not guess
@@ -362,14 +456,23 @@ def start_integrated_pc_spinal_bridge():
                         raise ValueError('stale/missing allocation matrix')
                     pid = [[getattr(row, field) for field in PC_SPINAL_PID_FIELDS]
                            for row in msg.motors]
-                    result = reconstruct_pc_spinal(command[1], pid, command[2],
-                                                   self.min_thrust, bound)
+                    targets = reconstruct_pc_spinal(command[1], pid, command[2],
+                                                     self.min_thrust, bound)
+                    result = (self.guard.fuse(targets, now, rospy.Time.now().to_sec())
+                              if measured else targets)
                 except (ValueError, TypeError, AttributeError) as exc:
                     rospy.logwarn_throttle(2.0, self.ns + ': ' + str(exc))
+                if measured and not result:
+                    self.guard.output = None
+                    self.guard.inhibit_until = now + 0.35
                 # Empty array invalidates input; C++ timeout handles silence.
                 self.pub.publish(Float32MultiArray(data=result))
 
     modules = [Module(i) for i in (1, 3)]
+    if measured:
+        rospy.logwarn('PC+Spinal target magnitude, measured angle, PWM saturation gate. '
+                      'No direct thrust measurement or gyro reconstruction.')
+        return modules
     rospy.logwarn('Integrated PC+Spinal target bridge active (approximation; '
                   'no gyro/saturation or actual servo-angle reconstruction)')
     return modules
@@ -382,20 +485,26 @@ def select_observer_thrust_source():
     if flags[0] != flags[1]:
         raise RuntimeError('BEETLE1 and BEETLE3 spinal_observer_input must match')
     source = rospy.get_param('~observer_thrust_source', 'pc_spinal' if flags[0] else 'qp')
-    if source not in ('pc_spinal', 'pwm', 'qp'):
-        raise ValueError('observer_thrust_source must be pc_spinal, pwm or qp')
+    if rospy.get_param('~expected_pc_spinal', False) and source != 'pc_spinal_measured':
+        raise RuntimeError('Wrong calibration file: expected pc_spinal_measured')
+    if source not in ('pc_spinal', 'pc_spinal_measured', 'pwm', 'qp'):
+        raise ValueError('observer_thrust_source must be pc_spinal, pc_spinal_measured, pwm or qp')
     if (source != 'qp') != flags[0]:
         raise RuntimeError('Selected source requires matching controller spinal_observer_input '
                            '(true for pc_spinal/pwm; false for qp), restart controllers')
-    if source == 'pc_spinal':
-        # This reconstructed target omits saturation, gyro and actual angle
-        # dynamics. Initially restrict it to read-only estimation experiments.
+    if source in ('pc_spinal', 'pc_spinal_measured'):
+        if source == 'pc_spinal_measured':
+            sim = rospy.get_param('/use_sim_time', False)
+            expected = 'simulation' if sim else 'hardware'
+            if type(sim) is not bool or rospy.get_param('~experiment_mode', '') != expected:
+                raise RuntimeError('experiment_mode must match /use_sim_time')
+        # Legacy target-angle data must not be used for model updates.
         for i in (1, 3):
             prefix = '/beetle%d/controller/' % i
             if rospy.get_param(prefix + 'unified_external_wrench_feedback', True):
                 raise RuntimeError('PC+Spinal evaluation requires external wrench '
                                    'feedback OFF on both controllers; restart controllers')
-            if rospy.get_param(prefix + 'online_payload_update/enabled', False):
+            if source == 'pc_spinal' and rospy.get_param(prefix + 'online_payload_update/enabled', False):
                 raise RuntimeError('PC+Spinal evaluation requires online payload update '
                                    'OFF on both controllers; restart controllers')
     return source
@@ -491,21 +600,37 @@ class MassEstimationNode:
         self.saved_candidate = None
         self.saved_applied = None
         self.observer_thrust_source = select_observer_thrust_source()
-        self.setup_online_payload()
+        # Subtract bias in box-root axes, then scale about the corrected zero.
+        self.bias_xy = tuple(float(rospy.get_param('~box_bias_' + a, 0.0)) for a in 'xy')
+        self.gain_xy = tuple(float(rospy.get_param('~box_gain_' + a, 1.0)) for a in 'xy')
+        if not (all(math.isfinite(v) and abs(v) <= 0.15 for v in self.bias_xy)
+                and all(0.5 <= v <= 2 for v in self.gain_xy)
+                and all(math.isfinite(v) for v in (self.tau_x_baseline, self.tau_y_baseline))):
+            raise ValueError('Invalid box bias [m], gain or torque baseline [Nm]')
+        self.raw_box_pub = rospy.Publisher('/mass_estimation/weight_from_box_before_xy_calibration',
+                                           Float64MultiArray, queue_size=10)
+        self.observer_modules = []
         self.tf_buffer = tf2_ros.Buffer(cache_time=rospy.Duration(10.0))
         self.tf_listener = tf2_ros.TransformListener(self.tf_buffer)
 
         # Only one input producer may publish to the existing C++ topic.
         if self.observer_thrust_source == 'pc_spinal':
             self.observer_modules = start_integrated_pc_spinal_bridge()
+        elif self.observer_thrust_source == 'pc_spinal_measured':
+            self.observer_modules = start_integrated_pc_spinal_bridge(measured=True)
         elif self.observer_thrust_source == 'pwm':
             self.observer_modules = start_integrated_pwm_bridge()
         else:
             self.observer_modules = []
+        self.setup_online_payload()
         from std_msgs.msg import String
         self.thrust_source_pub = rospy.Publisher(
             '/mass_estimation/observer_thrust_source', String, queue_size=1, latch=True)
         self.thrust_source_pub.publish(String(data=self.observer_thrust_source))
+        self.mode_pub = rospy.Publisher('/mass_estimation/experiment_mode', String,
+                                        queue_size=1, latch=True)
+        self.mode_pub.publish(String(data='simulation' if rospy.get_param('/use_sim_time', False)
+                                     else 'hardware'))
         rospy.loginfo('Observer thrust source: %s', self.observer_thrust_source)
         self.pid_sub = rospy.Subscriber(PID_TOPIC, PoseControlPid, self.on_pid, queue_size=10)
         self.model_sub = rospy.Subscriber(
@@ -551,6 +676,10 @@ class MassEstimationNode:
             self.last_valid_position_time = now
         elif self.online_enabled:
             with self.online_lock:
+                self.preview = None
+                self.last_good = -1.0
+                if self.online_request and now < self.online_request[2]:
+                    self.cancelled = True
                 if self.online_request is None:
                     # Only a brief TF failure may be skipped. Other failures
                     # (invalid mass, model mismatch, etc.) still clear the window.
@@ -564,7 +693,12 @@ class MassEstimationNode:
     def setup_online_payload(self):
         prefix = '/beetle1/controller/online_payload_update/'
         get = lambda name, default: rospy.get_param(prefix + name, default)
-        self.online_enabled = bool(get('enabled', False))
+        self.online_enabled = (get('enabled', False) is True and
+                               rospy.get_param('~allow_model_update', False) is True)
+        self.last_stamp = -1.0
+        self.preview = None
+        self.last_good = -1.0
+        self.cancelled = False
         self.online_lock = threading.Lock()
         self.online_status = {}
         self.online_samples = collections.deque()
@@ -575,14 +709,27 @@ class MassEstimationNode:
         self.online_applied_seen = False
         if not self.online_enabled:
             return
-        if not rospy.get_param('/beetle3/controller/online_payload_update/enabled', False):
-            rospy.logerr('Online payload disabled: beetle3 YAML is not enabled')
-            self.online_enabled = False
-            return
-        if not all(math.isfinite(v) for v in (self.tau_x_baseline, self.tau_y_baseline)) or (
-                get('require_explicit_torque_bias', True) and not all(
-                rospy.has_param(k) for k in ('~tau_x_baseline', '~tau_y_baseline'))):
-            rospy.logerr('Online payload requires explicit calibrated ~tau_x_baseline and ~tau_y_baseline')
+        peer = '/beetle3/controller/online_payload_update/'
+        calibrated = all(rospy.has_param('~' + k) and
+                         type(rospy.get_param('~' + k)) in (float, int)
+                         for k in ('mass_bias', 'tau_x_baseline', 'tau_y_baseline'))
+        # Leave the observer running even if model updates are inhibited.
+        if self.observer_thrust_source == 'pc_spinal_measured':
+            calibrated = (calibrated and
+                          rospy.get_param('~calibration_source', '') == 'pc_spinal_measured' and
+                          rospy.get_param('~calibration_mode', '') == rospy.get_param('~experiment_mode'))
+        if not (self.observer_thrust_source in ('pwm', 'pc_spinal_measured') and calibrated and
+                rospy.get_param('~calibration_confirmed', False) is True and
+                self.require_torque_enabled and self.observer_max_age <= 0.20 and
+                rospy.get_param(peer + 'enabled', False) is True and
+                rospy.get_param(prefix.rstrip('/')) == rospy.get_param(peer.rstrip('/')) and
+                abs(self.module_model_mass - self.model_mass) < 0.01 and
+                all(rospy.get_param('/beetle%d/controller/unified_external_wrench_feedback' % i,
+                                    True) is False for i in (1, 3)) and
+                rospy.get_param('~pwm_simulation', rospy.get_param('/use_sim_time', False))
+                == rospy.get_param('/use_sim_time', False)):
+            rospy.logerr('Update inhibited: check source/mode, explicit calibration, model, '
+                         'module config equality, feedback OFF and simulation mode')
             self.online_enabled = False
             return
         self.online_min = float(get('min_mass', 0.20))
@@ -611,25 +758,55 @@ class MassEstimationNode:
             self.online_enabled = False
             return
         # No latched update message: a stale command must not reapply on restart.
-        self.online_pub = rospy.Publisher('/assembly/online_payload_update', Float64MultiArray,
+        self.online_pub = rospy.Publisher('/assembly/online_payload_update_v2', Float64MultiArray,
                                           queue_size=10, latch=False)
+        self.pose_times = {}
+        self.pose_subs = [rospy.Subscriber('/beetle%d/mocap/pose' % i, PoseStamped,
+                          self.on_safety_pose, callback_args=i, queue_size=1) for i in (1, 2, 3)]
         self.online_subs = [rospy.Subscriber(
-            '/beetle%d/unified_control/online_payload_status' % i, Float64MultiArray,
+            '/beetle%d/unified_control/online_payload_status_v2' % i, Float64MultiArray,
             self.on_online_status, callback_args=i, queue_size=5) for i in (1, 3)]
+        self.approval = rospy.Service('~approve_payload', SetBool, self.approve_payload)
         self.online_timer = rospy.Timer(rospy.Duration(0.10), self.on_online_timer)
         rospy.logwarn('Online payload ENABLED: one positive point payload per controller process')
 
+    def on_safety_pose(self, msg, module_id):
+        stamp = msg.header.stamp.to_sec()
+        p, q = msg.pose.position, msg.pose.orientation
+        with self.online_lock:
+            if (not all(math.isfinite(v) for v in (p.x, p.y, p.z, stamp))
+                    or not 0.95 < q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w < 1.05
+                    or stamp <= 0 or stamp < self.pose_times.get(module_id, 0.)):
+                self.pose_times.pop(module_id, None)
+                if self.online_request:
+                    self.cancelled = True
+                self.preview = None
+                self.online_samples.clear()
+                return
+            self.pose_times[module_id] = stamp
+
     def on_online_status(self, msg, module_id):
-        if len(msg.data) != 6 or not all(math.isfinite(v) for v in msg.data):
+        if len(msg.data) != 8 or not all(math.isfinite(v) for v in msg.data):
             return
         with self.online_lock:
+            old = self.online_status.get(module_id)
+            if old and msg.data[6] <= old[1][6]:
+                return
             self.online_status[module_id] = (rospy.Time.now().to_sec(), tuple(msg.data))
 
     def online_fresh_status(self, now):
+        if self.observer_thrust_source == 'pc_spinal_measured' and (
+                len(self.observer_modules) != 2 or
+                not all(m.healthy() for m in self.observer_modules)):
+            return None
+        if any(i not in self.pose_times or not -0.05 <= now - self.pose_times[i] < 0.20
+               for i in (1, 2, 3)):
+            return None
         result = []
         for i in (1, 3):
             entry = self.online_status.get(i)
-            if entry is None or not 0 <= now - entry[0] < 0.5:
+            if (entry is None or not 0 <= now - entry[0] < 0.30 or
+                    not -0.05 <= now - entry[1][6] < 0.30):
                 return None
             result.append(entry[1])
         return result
@@ -639,18 +816,31 @@ class MassEstimationNode:
             return
         now = rospy.Time.now().to_sec()
         with self.online_lock:
-            if self.online_done or self.online_request is not None:
+            if self.online_done:
                 return
             status = self.online_fresh_status(now)
+            pending = self.online_request
+            if pending and now >= pending[2]:
+                return
+            tokens = (0, pending[1]) if pending else (0,)
             # This implementation assumes original Box CoG == Box root, as in
             # the checked-in BoxPassiveModel.yaml. Reject other configurations.
-            good = (status is not None and all(s[0] == 1 and s[1] == 0 and s[3] == 0
-                    and abs(s[4] - self.model_mass) < 0.01 for s in status) and
+            good = (status is not None and all(s[0] == 1 and s[1] in tokens and s[3] == 0
+                    and abs(s[7] - self.box_model_mass) < 0.001 and abs(s[4] - self.model_mass) < 0.01 for s in status) and
                     math.sqrt(sum((a-b)**2 for a,b in zip(box_cog, box_root))) < 0.005 and
                     self.online_min <= dm <= self.online_max and
                     abs(x) <= self.online_xmax and abs(y) <= self.online_ymax and
                     math.hypot(wrench.force.x, wrench.force.y) <= self.online_max_fxy and
                     abs(wrench.torque.z) <= self.online_max_tz)
+            if pending:
+                # Filter individual noisy samples through the same window bounds.
+                if not good or any(abs(a-b) > 3*lim for a,b,lim in
+                        zip((dm,x,y), pending[3:6], (self.online_mass_std, self.online_xy_std, self.online_xy_std))):
+                    self.cancelled = True
+                else:
+                    self.last_good = now
+                return
+            self.preview = None
             if not good:
                 self.online_samples.clear()
                 return
@@ -674,16 +864,37 @@ class MassEstimationNode:
                    for c, lim in zip(cols, (self.online_mass_std, self.online_xy_std, self.online_xy_std))):
                 return
             mass, px, py = (statistics.mean(c) for c in cols)
+            self.last_good = now
+            self.preview = (mass, px, py)
+            if self.saved_candidate is None or now - self.saved_candidate[0] >= 0.5:
+                req = [1., 0., 0., mass, px, py, self.online_z]
+                self.saved_candidate = self.payload_record(req, now)
+                self.payload_candidate_pub.publish(Float64MultiArray(data=self.saved_candidate))
+
+    def approve_payload(self, command):
+        with self.online_lock:
+            now = rospy.Time.now().to_sec()
+            if not command.data:
+                self.cancelled = True
+                return SetBoolResponse(True, 'Update inhibited; no rollback of applied increments')
+            status = self.online_fresh_status(now)
+            if (self.cancelled or self.online_done or self.online_request or not self.preview
+                    or not 0 <= now - self.last_good < 0.20 or not status
+                    or not all(s[0] == 1 and s[1] == 0 and s[3] == 0 and s[5] == 0 for s in status)):
+                return SetBoolResponse(False, 'No fresh stable candidate or update already used')
+            # Approve the displayed snapshot only while it still matches the window.
+            shown = self.saved_candidate
+            if (not shown or not 0 <= now - shown[0] < 0.75 or
+                    any(abs(a-b) > tol for a,b,tol in zip(
+                        shown[2:5], self.preview, (0.01,0.003,0.003)))):
+                return SetBoolResponse(False, 'Candidate changed; inspect updated estimate')
             token = float(rospy.Time.now().to_nsec() // 1000)
-            start = now + 3.0
-            self.online_request = [1.0, token, start, mass, px, py, self.online_z,
+            self.online_request = [1., token, now + 3., *shown[2:5], self.online_z,
                                    self.online_ramp, float(self.online_steps)]
             self.online_phase = 1
             self.saved_candidate = self.payload_record(self.online_request, now)
             self.payload_candidate_pub.publish(Float64MultiArray(data=self.saved_candidate))
-            rospy.logwarn('Payload candidate: token=%.0f dm=%.6f x=%.6f y=%.6f z=%.6f',
-                          token, mass, px, py, self.online_z)
-            rospy.logwarn('Online payload converged: dm=%.4f kg, Box xy=(%.4f, %.4f) m; preparing both modules', mass, px, py)
+            return SetBoolResponse(True, 'Preparing token %.0f; check applied_payload' % token)
 
     def on_online_timer(self, _event):
         now = rospy.Time.now().to_sec()
@@ -691,52 +902,55 @@ class MassEstimationNode:
             if self.online_done:
                 return
             status = self.online_fresh_status(now)
-            if self.online_request is None:
-                if status is not None and all(s[0] == 1 and s[1] == 0 and s[3] == 0 for s in status):
+            req = self.online_request
+            if req is None:
+                if self.cancelled:
+                    self.online_done = True
+                if status and all(s[0] == 1 and s[1] == 0 and s[3] == 0 for s in status):
                     if self.online_ready_since is None:
                         self.online_ready_since = now
                 else:
                     self.online_ready_since = None
+                    self.preview = None
                     self.online_samples.clear()
                 return
-            req = self.online_request
             token, start = req[1:3]
-            both_prepared = status is not None and all(s[1] == token and s[0] == 1 for s in status)
-            both_committed = status is not None and all(s[1] == token and s[2] == 1 for s in status)
-            if self.online_phase in (1, 2):
-                if now >= start - 0.5:
-                    if both_committed and both_prepared:
-                        self.online_phase = 4
-                        rospy.logwarn('Online payload: both commit ACKs received; application starts at %.3f', start)
-                    else:
-                        self.online_phase = 3
-                        rospy.logerr('Online payload: no matching ACKs; sending cancellation')
-                elif self.online_phase == 1 and both_prepared:
-                    self.online_phase = 2
-                elif self.online_phase == 2 and not both_prepared:
-                    self.online_phase = 3
-            if self.online_phase in (1, 2, 3):
-                data = list(req)
-                data[0] = float(self.online_phase)
-                self.online_pub.publish(Float64MultiArray(data=data))
-                if self.online_phase == 3 and now >= start:
-                    self.online_done = True
+            deadline = start + self.online_ramp + 5.
+            complete = lambda s: (s[1] == token and s[2] == 1 and s[3] == 1 and s[5] == 1
+                                  and abs(s[4] - self.model_mass - req[3]) < 0.01
+                                  and abs(s[7] - self.box_model_mass - req[3]) < 0.001)
+            if status and all(complete(s) for s in status):
+                self.online_done = self.online_applied_seen = True
+                self.saved_applied = self.payload_record(req, now)
+                self.applied_payload_pub.publish(Float64MultiArray(data=self.saved_applied))
+                rospy.logwarn('Payload applied by BOTH controllers, token %.0f', token)
                 return
-            if self.online_phase == 4:
-                # Acknowledgements reduce, but cannot eliminate, distributed
-                # commit failure. Never try a second automatic model update.
-                if status is not None and all(s[1] == token and s[3] >= 1.0 and s[5] == 1
-                                               and abs(s[4] - self.model_mass - req[3]) < 0.01 for s in status):
-                    self.online_done = True
-                    self.online_applied_seen = True
-                    self.saved_applied = self.payload_record(req, now)
-                    self.applied_payload_pub.publish(Float64MultiArray(data=self.saved_applied))
-                    rospy.logwarn('Payload applied: token=%.0f dm=%.6f x=%.6f y=%.6f z=%.6f',
-                                  req[1], req[3], req[4], req[5], req[6])
-                    rospy.logwarn('Online payload applied on BOTH modules: total mass %.4f kg', self.model_mass + req[3])
-                elif now > start + self.online_ramp + 5.0:
-                    self.online_done = True
-                    rospy.logerr('Online payload transition not confirmed on both modules; land and inspect status')
+            if self.online_phase != 3:
+                prepared = status and all(s[1] == token for s in status)
+                committed = prepared and all(s[2] == 1 for s in status)
+                safe = (status and all(complete(s) or (
+                    s[0] == 1 and s[5] == 0 and s[1] in (0, token) and 0 <= s[3] <= 1
+                    and abs(s[4] - self.model_mass - s[3]*req[3]) < 0.01
+                    and abs(s[7] - self.box_model_mass - s[3]*req[3]) < 0.001)
+                    for s in status) and abs(status[0][3]-status[1][3]) <= 0.15)
+                if (self.cancelled or not safe or now > deadline or
+                        (now < start and not 0 <= now - self.last_good < 0.20) or
+                        (self.online_phase >= 2 and not prepared) or
+                        (now >= start - 0.5 and not committed) or
+                        (now >= start and self.online_phase != 4)):
+                    self.online_phase = 3
+                    rospy.logerr('Update cancelled or unconfirmed; inspect BOTH model states; '
+                                 'partial changes may remain. Land safely.')
+                elif now >= start - 0.5:
+                    self.online_phase = 4
+                elif prepared:
+                    self.online_phase = 2
+            data = list(req)
+            data[0] = float(self.online_phase)
+            data.append(now)  # v2: bound transport age of each authorization
+            self.online_pub.publish(Float64MultiArray(data=data))
+            if self.online_phase == 3 and now >= deadline:
+                self.online_done = True
 
     def on_pid(self, msg):
         try:
@@ -804,6 +1018,10 @@ class MassEstimationNode:
             rospy.logwarn_throttle(5.0, 'Invalid observer frame or timestamp')
             self.position_status(9, now)
             return
+        if self.online_enabled and stamp <= self.last_stamp:
+            self.position_status(9, now)
+            return
+        self.last_stamp = stamp
         wrench = msg.wrench
         f, tau = wrench.force, wrench.torque
         if not all(math.isfinite(v) for v in (f.x, f.y, f.z, tau.x, tau.y, tau.z)):
@@ -890,6 +1108,13 @@ class MassEstimationNode:
         # リーダー座標軸から箱座標軸へ回転
         weight_box_x =  c * dx + s * dy
         weight_box_y = -s * dx + c * dy
+
+        self.publish_xy(self.raw_box_pub, weight_box_x, weight_box_y)
+        weight_box_x = (weight_box_x - self.bias_xy[0]) * self.gain_xy[0]
+        weight_box_y = (weight_box_y - self.bias_xy[1]) * self.gain_xy[1]
+        # Keep the two reported positions consistent after calibration.
+        weight_G_x = box_G_x + c * weight_box_x - s * weight_box_y
+        weight_G_y = box_G_y + s * weight_box_x + c * weight_box_y
 
         # SDF assumption: nominal 1.5 kg box CoG is at box/root (inertial pose=0).
         fraction = dm / (self.box_model_mass + dm)
