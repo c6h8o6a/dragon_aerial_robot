@@ -14,9 +14,9 @@ box_bias_x: 0.0
 box_bias_y: 0.0
 box_gain_x: 1.0
 box_gain_y: 1.0
-model_mass: 8.882586
-beetle1_mass: 3.691293
-beetle3_mass: 3.691293
+model_mass: 8.0
+beetle1_mass: 3.25
+beetle3_mass: 3.25
 box_model_mass: 1.5
 gravity: 9.797
 min_payload_mass: 0.20
