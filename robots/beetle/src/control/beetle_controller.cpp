@@ -1,4 +1,6 @@
 #include <beetle/control/beetle_controller.h>
+#include <beetle/control/thrust_calibration.h>
+#include <XmlRpcValue.h>
 
 #include <algorithm>
 #include <cmath>
@@ -6,6 +8,98 @@
 #include <sstream>
 
 using namespace std;
+
+namespace
+{
+  double numericMember(XmlRpc::XmlRpcValue& map, const std::string& key)
+  {
+    if (map.getType() != XmlRpc::XmlRpcValue::TypeStruct || !map.hasMember(key))
+      throw std::runtime_error("missing motor calibration field: " + key);
+    auto value = map[key];
+    if (value.getType() == XmlRpc::XmlRpcValue::TypeInt)
+      return static_cast<int>(value);
+    if (value.getType() == XmlRpc::XmlRpcValue::TypeDouble)
+      return static_cast<double>(value);
+    throw std::runtime_error("non-numeric motor calibration field: " + key);
+  }
+
+  void configureThrustCalibration(const ros::NodeHandle& nh)
+  {
+    using namespace beetle_thrust_calibration;
+    const std::string prefix = "controller/thrust_calibration/";
+    bool enabled = false;
+    if (nh.hasParam(prefix + "enabled") && !nh.getParam(prefix + "enabled", enabled))
+      throw std::runtime_error("thrust_calibration/enabled must be boolean");
+
+    // Always start from the immutable YAML nominal snapshot. Restarting the
+    // controller or disabling calibration must never multiply an already
+    // calibrated polynomial again.
+    XmlRpc::XmlRpcValue nominal;
+    const bool have_nominal = nh.getParam("motor_info_nominal", nominal);
+    if (!have_nominal && enabled)
+      throw std::runtime_error("thrust calibration requires motor_info_nominal in MotorInfo.yaml");
+    if (have_nominal && nominal.getType() != XmlRpc::XmlRpcValue::TypeStruct)
+      throw std::runtime_error("motor_info_nominal must be a dictionary");
+
+    double k = 1.0;
+    if (enabled) {
+      int robot_id = 0;
+      double k1 = 0.0, k3 = 0.0;
+      if (!nh.getParam("robot_id", robot_id) || (robot_id != 1 && robot_id != 3) ||
+          !nh.getParam(prefix + "beetle1", k1) || !nh.getParam(prefix + "beetle3", k3))
+        throw std::runtime_error("thrust calibration requires robot_id 1 or 3 and both coefficients");
+      // Validate both entries, even on the follower.
+      scaleForce(1.0, k1);
+      scaleForce(1.0, k3);
+      k = robot_id == 1 ? k1 : k3;
+    }
+
+    if (have_nominal) {
+      XmlRpc::XmlRpcValue effective = nominal;
+      if (enabled) {
+        if (numericMember(nominal, "pwm_conversion_mode") != 0)
+          throw std::runtime_error("thrust calibration supports SQRT_MODE only");
+        const double count = numericMember(nominal, "vel_ref_num");
+        if (!std::isfinite(count) || count < 1 || count > 16 || std::floor(count) != count)
+          throw std::runtime_error("invalid motor reference count");
+        const double pmin = numericMember(nominal, "min_pwm");
+        const double pmax = numericMember(nominal, "max_pwm");
+        if (!(0 <= pmin && pmin < pmax && pmax <= 1))
+          throw std::runtime_error("invalid PWM limits");
+        // Keep the existing PWM at idle and force landing: these thresholds
+        // are expressed in thrust units, not in PWM.
+        for (const std::string key : {"min_thrust", "force_landing_thrust"}) {
+          const double value = numericMember(nominal, key);
+          if (value < 0) throw std::runtime_error("negative thrust threshold: " + key);
+          effective[key] = scaleForce(value, k);
+        }
+        for (int i = 1; i <= static_cast<int>(count); ++i) {
+          const std::string ref = "ref" + std::to_string(i);
+          if (!nominal.hasMember(ref))
+            throw std::runtime_error("missing motor reference: " + ref);
+          auto& n = nominal[ref];
+          SqrtReference curve{numericMember(n, "voltage"), numericMember(n, "max_thrust"),
+                              {numericMember(n, "polynominal0"), numericMember(n, "polynominal1"),
+                               numericMember(n, "polynominal2")}};
+          const auto corrected = calibratedReference(curve, k);
+          effective[ref]["max_thrust"] = corrected.max_thrust;
+          for (int j = 0; j < 3; ++j)
+            effective[ref]["polynominal" + std::to_string(j)] = corrected.coefficient[j];
+        }
+      }
+      // Publish the complete validated map before any ControlBase or unified
+      // controller reads it. No partial writes and no change during flight.
+      nh.setParam("motor_info", effective);
+    }
+    nh.setParam(prefix + "applied_scale", k);
+    if (enabled)
+      ROS_WARN_STREAM("[ThrustCalibration] EXPERIMENTAL startup calibration, "
+                      << nh.getNamespace() << ": k=" << k
+                      << "; revalidate payload zero/bias and thrust margin");
+    else
+      ROS_INFO_STREAM("[ThrustCalibration] disabled for " << nh.getNamespace());
+  }
+}  // namespace
 
 namespace aerial_robot_control
 {
@@ -81,6 +175,7 @@ namespace aerial_robot_control
                                     double ctrl_loop_rate
                                     )
   {
+    configureThrustCalibration(nh);
     GimbalrotorController::initialize(nh, nhp, robot_model, estimator, navigator, ctrl_loop_rate);
     wrench_pid_msg_.x.total.resize(1);
     wrench_pid_msg_.x.p_term.resize(1);

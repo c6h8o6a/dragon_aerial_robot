@@ -1,4 +1,4 @@
-motor_info:
+motor_info: &nominal_motor_info
         min_pwm: 0.5 # 1000 [ms]
         max_pwm: 0.85 # 1700 [ms]
         min_thrust: 2.0 #  [N]
@@ -30,3 +30,6 @@ motor_info:
                 polynominal2: 0.127998309 # x10
                 polynominal1: -12.364605078  # x10
                 polynominal0: 29.8408179290 # x1
+
+# Immutable input to BeetleController startup calibration. Do not edit separately.
+motor_info_nominal: *nominal_motor_info

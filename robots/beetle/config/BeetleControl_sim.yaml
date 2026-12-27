@@ -1,6 +1,12 @@
 aerial_robot_control_name: aerial_robot_control/beetle_controller
 
 controller:
+  # Simulation uses an ideal plant; this option only changes its command conversion and limits.
+  # Startup only; both robots must use the same file. Disabled = original motor_info.
+  thrust_calibration:
+    enabled: false
+    beetle1: 1.0
+    beetle3: 1.0
   # Observer input: PWM-derived thrust + measured gimbal angle (real and Gazebo).
   # Missing, saturated or stale telemetry disables the observer input (no QP fallback).
   spinal_observer_input: true

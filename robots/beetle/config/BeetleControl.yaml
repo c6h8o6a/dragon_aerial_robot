@@ -1,6 +1,12 @@
 aerial_robot_control_name: aerial_robot_control/beetle_controller
 
 controller:
+  # Experimental coefficients inferred from flight bags; verify with a thrust stand.
+  # Startup only; both robots must use the same file. Disabled = original motor_info.
+  thrust_calibration:
+    enabled: true
+    beetle1: 0.827
+    beetle3: 1.0
   # Observer input: PWM-derived thrust + measured gimbal angle (real and Gazebo).
   # Missing, saturated or stale telemetry disables the observer input (no QP fallback).
   spinal_observer_input: true
@@ -23,7 +29,7 @@ controller:
     require_explicit_torque_bias: true
     max_horizontal_force: 2.0    # N, reject non-gravity residuals
     max_yaw_moment: 0.3          # Nm
-  formation_cog_correction_x: 0.036590
+  formation_cog_correction_x: 0.0 # 0.036590
   formation_cog_correction_y: 0.003545
   formation_cog_correction_z: 0.0
   torque_allocation_matrix_inv_pub_interval: 0.05
