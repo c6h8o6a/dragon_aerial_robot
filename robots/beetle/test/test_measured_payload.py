@@ -90,6 +90,40 @@ class TestPayload(unittest.TestCase):
         self.assertIsNotNone(self.n.preview)
         self.n.online_pub.publish.assert_not_called()
 
+    def test_timer_reads_clock_inside_status_lock(self):
+        self.status()
+        self.n.on_online_timer(None)
+        ready_since = self.n.online_ready_since
+        self.assertIsNotNone(ready_since)
+        self.now += .10
+        self.status()
+        ctx = self
+        lock = self.n.online_lock
+
+        class StatusArrivesBeforeLock:
+            def __enter__(self):
+                lock.acquire()
+                ctx.now += .01
+                for i, (_, status) in ctx.n.online_status.items():
+                    ctx.n.online_status[i] = (ctx.now, status)
+            def __exit__(self, *exc):
+                lock.release()
+
+        # Reproduce a status callback winning the lock after the timer
+        # starts. A clock read taken before lock acquisition is stale.
+        with patch.object(self.n, 'online_lock', StatusArrivesBeforeLock()):
+            self.n.on_online_timer(None)
+        self.assertEqual(self.n.online_ready_since, ready_since)
+
+    def test_diagnostic_identifies_missing_pose(self):
+        self.status()
+        self.n.on_online_timer(None)
+        del self.n.pose_times[2]
+        self.now += .1
+        self.n.on_online_timer(None)
+        self.assertEqual(self.n.online_reset_reason, 'BEETLE2 pose missing')
+        self.assertFalse(self.n.approve_payload(self.cmd).success)
+
     def test_bias_and_axes(self):
         self.sample()
         v=self.n.position_sample_pub.publish.call_args[0][0].data

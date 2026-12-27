@@ -678,6 +678,7 @@ class MassEstimationNode:
             with self.online_lock:
                 self.preview = None
                 self.last_good = -1.0
+                self.online_candidate_reason = 'position status %d' % code
                 if self.online_request and now < self.online_request[2]:
                     self.cancelled = True
                 if self.online_request is None:
@@ -707,6 +708,11 @@ class MassEstimationNode:
         self.online_phase = 0
         self.online_done = False
         self.online_applied_seen = False
+        self.online_status_reason = 'waiting for safety inputs'
+        self.online_candidate_reason = 'waiting for stable hover'
+        self.online_reset_reason = 'not reset'
+        self.online_reset_time = -1.0
+        self.online_diag_time = -1.0
         if not self.online_enabled:
             return
         peer = '/beetle3/controller/online_payload_update/'
@@ -781,6 +787,10 @@ class MassEstimationNode:
         self.online_subs = [rospy.Subscriber(
             '/beetle%d/unified_control/online_payload_status_v2' % i, Float64MultiArray,
             self.on_online_status, callback_args=i, queue_size=5) for i in (1, 3)]
+        from std_msgs.msg import String
+        self.online_diag_type = String
+        self.online_diag_pub = rospy.Publisher(
+            '/mass_estimation/online_update_diagnostic', String, queue_size=1)
         self.approval = rospy.Service('~approve_payload', SetBool, self.approve_payload)
         self.online_timer = rospy.Timer(rospy.Duration(0.10), self.on_online_timer)
         rospy.logwarn('Online payload ENABLED: one positive point payload per controller process')
@@ -789,7 +799,11 @@ class MassEstimationNode:
         # Caller holds online_lock. A missing/invalid source breaks continuous
         # readiness, invalidates any candidate and cancels an in-flight update.
         self.pose_times.pop(module_id, None)
+        if self.online_ready_since is not None:
+            self.online_reset_reason = 'BEETLE%d pose invalid or gap' % module_id
+            self.online_reset_time = rospy.Time.now().to_sec()
         self.online_ready_since = None
+        self.online_candidate_reason = 'BEETLE%d pose invalid or gap' % module_id
         self.last_good = -1.0
         self.preview = None
         self.online_samples.clear()
@@ -847,27 +861,59 @@ class MassEstimationNode:
             self.online_status[module_id] = (rospy.Time.now().to_sec(), tuple(msg.data))
 
     def online_fresh_status(self, now):
-        if self.observer_thrust_source == 'pc_spinal_measured' and (
-                len(self.observer_modules) != 2 or
-                not all(m.healthy() for m in self.observer_modules)):
-            return None
-        if any(i not in self.pose_times or not -0.05 <= now - self.pose_times[i] < 0.20
-               for i in (1, 2, 3)):
-            return None
+        if self.observer_thrust_source == 'pc_spinal_measured':
+            if len(self.observer_modules) != 2:
+                self.online_status_reason = 'missing PC+Spinal bridges'
+                return None
+            for module in self.observer_modules:
+                if not module.healthy():
+                    self.online_status_reason = '%s: PC+Spinal telemetry not healthy' % module.ns
+                    return None
+        for i in (1, 2, 3):
+            if i not in self.pose_times:
+                self.online_status_reason = 'BEETLE%d pose missing' % i
+                return None
+            age = now - self.pose_times[i]
+            if not -0.05 <= age < 0.20:
+                self.online_status_reason = 'BEETLE%d pose age %.3fs' % (i, age)
+                return None
         result = []
         for i in (1, 3):
             entry = self.online_status.get(i)
-            if (entry is None or not 0 <= now - entry[0] < 0.30 or
-                    not -0.05 <= now - entry[1][6] < 0.30):
+            if entry is None:
+                self.online_status_reason = 'BEETLE%d status missing' % i
+                return None
+            if not 0 <= now - entry[0] < 0.30 or not -0.05 <= now - entry[1][6] < 0.30:
+                self.online_status_reason = 'BEETLE%d status age receipt=%.3fs source=%.3fs' % (
+                    i, now - entry[0], now - entry[1][6])
                 return None
             result.append(entry[1])
+        self.online_status_reason = 'fresh'
         return result
 
-    def online_sample(self, dm, x, y, wrench, box_cog, box_root):
+    def publish_online_diagnostic_locked(self, now):
+        if 0 <= now - self.online_diag_time < 1.0:
+            return
+        self.online_diag_time = now
+        ready = now - self.online_ready_since if self.online_ready_since is not None else 0.
+        span = self.online_samples[-1][0] - self.online_samples[0][0] if self.online_samples else 0.
+        age = now - self.saved_candidate[0] if self.saved_candidate is not None else -1.
+        text = ('time=%.3f status=%s candidate=%s ready=%.2f/%.2fs '
+                'window=%.2f/%.2fs samples=%d candidate_age=%.3fs '
+                'last_ready_reset=%.3f %s') % (
+                    now, self.online_status_reason, self.online_candidate_reason,
+                    ready, self.online_settle, span, self.online_window,
+                    len(self.online_samples), age, self.online_reset_time,
+                    self.online_reset_reason)
+        self.online_diag_pub.publish(self.online_diag_type(data=text))
+
+    def online_sample(self, dm, x, y, wrench, box_cog, box_root, stamp):
         if not self.online_enabled:
             return
-        now = rospy.Time.now().to_sec()
         with self.online_lock:
+            # Status callbacks also take online_lock. Sampling now before the
+            # lock can make a newer received status look future-dated.
+            now = rospy.Time.now().to_sec()
             if self.online_done:
                 return
             status = self.online_fresh_status(now)
@@ -877,13 +923,21 @@ class MassEstimationNode:
             tokens = (0, pending[1]) if pending else (0,)
             # This implementation assumes original Box CoG == Box root, as in
             # the checked-in BoxPassiveModel.yaml. Reject other configurations.
-            good = (status is not None and all(s[0] == 1 and s[1] in tokens and s[3] == 0
-                    and abs(s[7] - self.box_model_mass) < 0.001 and abs(s[4] - self.model_mass) < 0.01 for s in status) and
-                    math.sqrt(sum((a-b)**2 for a,b in zip(box_cog, box_root))) < 0.005 and
-                    self.online_min <= dm <= self.online_max and
-                    abs(x) <= self.online_xmax and abs(y) <= self.online_ymax and
-                    math.hypot(wrench.force.x, wrench.force.y) <= self.online_max_fxy and
-                    abs(wrench.torque.z) <= self.online_max_tz)
+            # Recheck the observer stamp after acquiring the lock. Do not
+            # extend the freshness of an observation that waited for the lock.
+            checks = [
+                (-0.05 <= now - stamp <= self.observer_max_age, 'observer age after lock %.3fs' % (now-stamp)),
+                (status is not None, self.online_status_reason),
+                (status is not None and all(s[0] == 1 and s[1] in tokens and s[3] == 0
+                    and abs(s[7] - self.box_model_mass) < 0.001 and abs(s[4] - self.model_mass) < 0.01 for s in status),
+                    'controller ready/token/model mismatch'),
+                (math.sqrt(sum((a-b)**2 for a,b in zip(box_cog, box_root))) < 0.005, 'Box CoG/root offset'),
+                (self.online_min <= dm <= self.online_max, 'payload mass bounds'),
+                (abs(x) <= self.online_xmax and abs(y) <= self.online_ymax, 'payload XY bounds'),
+                (math.hypot(wrench.force.x, wrench.force.y) <= self.online_max_fxy, 'horizontal force bound'),
+                (abs(wrench.torque.z) <= self.online_max_tz, 'yaw moment bound')]
+            reason = next((reason for passed, reason in checks if not passed), None)
+            good = reason is None
             if pending:
                 # Filter individual noisy samples through the same window bounds.
                 if not good or any(abs(a-b) > 3*lim for a,b,lim in
@@ -894,9 +948,11 @@ class MassEstimationNode:
                 return
             self.preview = None
             if not good:
+                self.online_candidate_reason = reason
                 self.online_samples.clear()
                 return
             if self.online_ready_since is None or now - self.online_ready_since < self.online_settle:
+                self.online_candidate_reason = 'waiting for continuous ready'
                 self.online_samples.clear()
                 return
             if self.online_samples and not 0.0 <= now - self.online_samples[-1][0] <= 0.25:
@@ -905,18 +961,22 @@ class MassEstimationNode:
             while self.online_samples and now - self.online_samples[0][0] > self.online_window:
                 self.online_samples.popleft()
             if len(self.online_samples) < 20 or now - self.online_samples[0][0] < self.online_window - 0.25:
+                self.online_candidate_reason = 'collecting stability window'
                 return
             cols = list(zip(*self.online_samples))[1:]
             std = [statistics.pstdev(c) for c in cols]
             if std[0] > self.online_mass_std or max(std[1:]) > self.online_xy_std:
+                self.online_candidate_reason = 'window std kg/x/y m %.4f %.4f %.4f' % tuple(std)
                 return
             # Also reject drift between the first and second half of the window.
             half = len(self.online_samples) // 2
             if any(abs(statistics.mean(c[:half]) - statistics.mean(c[half:])) > lim
                    for c, lim in zip(cols, (self.online_mass_std, self.online_xy_std, self.online_xy_std))):
+                self.online_candidate_reason = 'window drift bound'
                 return
             mass, px, py = (statistics.mean(c) for c in cols)
             self.last_good = now
+            self.online_candidate_reason = 'stable'
             self.preview = (mass, px, py)
             if self.saved_candidate is None or now - self.saved_candidate[0] >= 0.5:
                 req = [1., 0., 0., mass, px, py, self.online_z]
@@ -933,7 +993,10 @@ class MassEstimationNode:
             if (self.cancelled or self.online_done or self.online_request or not self.preview
                     or not 0 <= now - self.last_good < 0.20 or not status
                     or not all(s[0] == 1 and s[1] == 0 and s[3] == 0 and s[5] == 0 for s in status)):
-                return SetBoolResponse(False, 'No fresh stable candidate or update already used')
+                return SetBoolResponse(False, 'No fresh stable candidate or update already used: '
+                                       'status=%s; candidate=%s; last_ready_reset=%s' %
+                                       (self.online_status_reason, self.online_candidate_reason,
+                                        self.online_reset_reason))
             # Approve the displayed snapshot only while it still matches the window.
             shown = self.saved_candidate
             if (not shown or not 0 <= now - shown[0] < 0.75 or
@@ -949,8 +1012,9 @@ class MassEstimationNode:
             return SetBoolResponse(True, 'Preparing token %.0f; check applied_payload' % token)
 
     def on_online_timer(self, _event):
-        now = rospy.Time.now().to_sec()
         with self.online_lock:
+            # Read the clock and the status snapshot under the same lock.
+            now = rospy.Time.now().to_sec()
             if self.online_done:
                 return
             status = self.online_fresh_status(now)
@@ -962,10 +1026,17 @@ class MassEstimationNode:
                     if self.online_ready_since is None:
                         self.online_ready_since = now
                 else:
+                    reason = self.online_status_reason if status is None else 'controller not ready'
+                    if self.online_ready_since is not None:
+                        self.online_reset_reason = reason
+                        self.online_reset_time = now
                     self.online_ready_since = None
+                    self.online_candidate_reason = reason
                     self.preview = None
                     self.online_samples.clear()
+                self.publish_online_diagnostic_locked(now)
                 return
+            self.publish_online_diagnostic_locked(now)
             token, start = req[1:3]
             deadline = start + self.online_ramp + 5.
             complete = lambda s: (s[1] == token and s[2] == 1 and s[3] == 1 and s[5] == 1
@@ -1188,7 +1259,7 @@ class MassEstimationNode:
             self.position_sample_pub.publish(Float64MultiArray(data=[
                 stamp, dm, weight_box_x, weight_box_y, box_shift_x, box_shift_y]))
             self.last_position_sample_time = stamp
-        self.online_sample(dm, weight_box_x, weight_box_y, wrench, box_cog, box_root)
+        self.online_sample(dm, weight_box_x, weight_box_y, wrench, box_cog, box_root, stamp)
 
         rospy.loginfo_throttle(
             2.0, 'dm=%+.3f kg | weight/G_model=(%+.2f,%+.2f) mm | '
