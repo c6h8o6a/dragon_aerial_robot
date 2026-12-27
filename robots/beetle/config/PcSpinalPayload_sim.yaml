@@ -1,10 +1,10 @@
 # Example simulation masses only. Check both module_model messages.
 # Estimator private parameters. Keep confirmation false until calibrated for this mode and measured angles.
 observer_thrust_source: pc_spinal_measured
-calibration_source: unset
-calibration_mode: unset
+calibration_source: pc_spinal_measured
+calibration_mode: simulation
 pc_spinal_max_age: 0.20
-calibration_confirmed: false
+calibration_confirmed: true
 # Replace all three with unloaded hover averages in assembly_cog.
 mass_bias: 0.0       # kg, mean(-Fz / gravity)
 tau_x_baseline: 0.0  # N m

@@ -52,10 +52,11 @@ def run(exe, fault, mass, x, y):
                 for j in range(600):
                     ctx.now = 100+j/10.
                     ctx.telemetry()
-                    if fault and j>=555:
+                    if fault == 'pwm' and j>=555:
                         n.observer_modules[1].on_pulses(Obj(motor_value=[1700]*4))
                     valid = all(m.healthy() for m in n.observer_modules)
-                    n.pose_times=dict.fromkeys((1,2,3),ctx.now)
+                    ctx.safety_poses(include_box=not (fault == 'box' and j>=555),
+                                     missing_robot=3 if fault == 'ground_truth' and j>=555 else None)
                     for tick in range(4):
                         req = outgoing.pop(0) if outgoing else []
                         data = [ctx.now+tick*.025,int(valid),int(bool(req))]+req
@@ -78,7 +79,7 @@ def run(exe, fault, mass, x, y):
                     assert 0<steps[0]<20 and not n.online_applied_seen and n.online_phase==3
                 else:
                     assert steps==[20,20] and n.online_applied_seen and abs(n.saved_applied[-1]-8.-mass)<1e-8
-                print('PWM fault' if fault else 'normal','steps',steps,'applied',n.online_applied_seen,
+                print(fault + ' fault' if fault else 'normal','steps',steps,'applied',n.online_applied_seen,
                       'candidate kg,x,y:',n.online_request[3:6])
             finally:
                 proc.stdin.close()
@@ -99,5 +100,5 @@ if __name__=='__main__':
         path.write_text(driver)
         exe=Path(tmp)/'pair'
         subprocess.run(['g++','-std=c++14','-pthread',str(path),'-o',str(exe)],check=True)
-        for fault in (False, True):
+        for fault in (None, 'pwm', 'box', 'ground_truth'):
             run(exe,fault,args.mass,args.x,args.y)

@@ -31,6 +31,7 @@ class Bridge(base.TestPayload):
             key='/beetle%d/motor_info'%i
             self.params[key]={'min_pwm':.5,'max_pwm':.85,'min_thrust':2.}
             self.params[key+'/min_thrust']=2.
+        ros.Subscriber.reset_mock()
         self.n=mod.MassEstimationNode()
         self.n.box_geometry=lambda _: ((0.,0.,0.),(0.,0.,0.),base.math.pi)
         self.assertTrue(self.n.online_enabled)
@@ -52,9 +53,115 @@ class Bridge(base.TestPayload):
             b.on_pulses(Obj(motor_value=[1450]*4+[0]*4))
             b.on_pid(self.pid)
 
-    def status(self,*args):
+    def status(self,*args,**kwargs):
         self.telemetry()
-        super().status(*args)
+        super().status(*args,**kwargs)
+
+    def test_safety_pose_source(self):
+        topics = {c.args[0] for c in ros.Subscriber.call_args_list}
+        if self.mode == 'simulation':
+            self.assertIn('/gazebo/model_states', topics)
+            for i in (1, 3):
+                self.assertIn('/beetle%d/ground_truth' % i, topics)
+            for i in (1, 2, 3):
+                self.assertNotIn('/beetle%d/mocap/pose' % i, topics)
+        else:
+            self.assertNotIn('/gazebo/model_states', topics)
+            for i in (1, 3):
+                self.assertNotIn('/beetle%d/ground_truth' % i, topics)
+            for i in (1, 2, 3):
+                self.assertIn('/beetle%d/mocap/pose' % i, topics)
+        self.status()
+        self.assertIsNotNone(self.n.online_fresh_status(self.now))
+
+    def test_sim_ground_truth_stale(self):
+        if self.mode != 'simulation':
+            self.skipTest('Gazebo only')
+        self.stable()
+        self.now += .25
+        self.status(missing_robot=3)
+        self.assertIsNone(self.n.online_fresh_status(self.now))
+        self.n.on_online_timer(None)
+        self.assertIsNone(self.n.preview)
+        self.assertFalse(self.n.approve_payload(self.cmd).success)
+
+    def test_sim_ground_truth_reject_old_or_future_stamp(self):
+        if self.mode != 'simulation':
+            self.skipTest('Gazebo only')
+        for offset in (-.25, .10):
+            self.now += .1
+            self.status()
+            self.n.on_online_timer(None)
+            self.assertIsNotNone(self.n.online_fresh_status(self.now))
+            self.n.on_sim_ground_truth(self.ground_truth(self.now + offset), 1)
+            self.assertNotIn(1, self.n.pose_times)
+            self.assertIsNone(self.n.online_ready_since)
+            self.assertIsNone(self.n.online_fresh_status(self.now))
+
+    def test_sim_ground_truth_gap_cancels_approved(self):
+        if self.mode != 'simulation':
+            self.skipTest('Gazebo only')
+        self.stable()
+        self.assertTrue(self.n.approve_payload(self.cmd).success)
+        # Keep other data fresh while only BEETLE3 ground truth drops out.
+        for _ in range(2):
+            self.now += .1
+            self.status(missing_robot=3)
+        self.now += .1
+        self.status()
+        self.assertTrue(self.n.cancelled)
+        self.n.on_online_timer(None)
+        self.assertEqual(self.n.online_phase, 3)
+
+    def test_sim_box_stale(self):
+        if self.mode != 'simulation':
+            self.skipTest('Gazebo only')
+        self.stable()
+        self.now += .25
+        self.status(include_box=False)
+        self.assertIsNone(self.n.online_fresh_status(self.now))
+        self.n.on_online_timer(None)
+        self.assertIsNone(self.n.preview)
+        self.assertIsNone(self.n.online_ready_since)
+        self.assertFalse(self.n.approve_payload(self.cmd).success)
+
+    def test_sim_box_invalid(self):
+        if self.mode != 'simulation':
+            self.skipTest('Gazebo only')
+        invalid_position = self.pose()
+        invalid_position.position.z = float('nan')
+        invalid_quat = self.pose()
+        invalid_quat.orientation.w = 0.
+        invalid = [
+            Obj(name=['ground_plane'], pose=[self.pose()]),
+            Obj(name=['beetle2', 'beetle2'], pose=[self.pose(), self.pose()]),
+            Obj(name=['beetle2'], pose=[]),
+            Obj(name=['beetle2'], pose=[invalid_position]),
+            Obj(name=['beetle2'], pose=[invalid_quat]),
+        ]
+        for msg in invalid:
+            self.now += .1
+            self.status()
+            self.n.on_online_timer(None)
+            self.assertIsNotNone(self.n.online_fresh_status(self.now))
+            self.n.on_sim_box_pose(msg)
+            self.assertIsNone(self.n.online_fresh_status(self.now))
+            self.assertIsNone(self.n.online_ready_since)
+            self.assertEqual(len(self.n.online_samples), 0)
+            self.assertFalse(self.n.approve_payload(self.cmd).success)
+
+    def test_sim_box_recovery_after_gap_cancels_approved(self):
+        if self.mode != 'simulation':
+            self.skipTest('Gazebo only')
+        self.stable()
+        self.assertTrue(self.n.approve_payload(self.cmd).success)
+        self.now += .25
+        # The Box returns before the timer observes the missing messages.
+        # The receive gap must nevertheless invalidate approval.
+        self.status()
+        self.assertTrue(self.n.cancelled)
+        self.n.on_online_timer(None)
+        self.assertEqual(self.n.online_phase, 3)
 
     def test_measured(self):
         self.status()

@@ -761,8 +761,23 @@ class MassEstimationNode:
         self.online_pub = rospy.Publisher('/assembly/online_payload_update_v2', Float64MultiArray,
                                           queue_size=10, latch=False)
         self.pose_times = {}
-        self.pose_subs = [rospy.Subscriber('/beetle%d/mocap/pose' % i, PoseStamped,
-                          self.on_safety_pose, callback_args=i, queue_size=1) for i in (1, 2, 3)]
+        # Keep the simulation safety pose sources aligned with the existing
+        # Gazebo ground-truth estimator. The passive Box has no Odometry:
+        # its TF broadcaster already uses Gazebo ModelStates.
+        if rospy.get_param('/use_sim_time', False) is True:
+            from nav_msgs.msg import Odometry
+            from gazebo_msgs.msg import ModelStates
+            self.pose_subs = [rospy.Subscriber('/beetle%d/ground_truth' % i, Odometry,
+                              self.on_sim_ground_truth, callback_args=i, queue_size=1)
+                              for i in (1, 3)]
+            self.pose_subs.append(rospy.Subscriber('/gazebo/model_states', ModelStates,
+                                                   self.on_sim_box_pose, queue_size=1))
+            rospy.loginfo('Online payload pose safety: Gazebo ground_truth (1,3), ModelStates (2)')
+        else:
+            self.pose_subs = [rospy.Subscriber('/beetle%d/mocap/pose' % i, PoseStamped,
+                              self.on_safety_pose, callback_args=i, queue_size=1)
+                              for i in (1, 2, 3)]
+            rospy.loginfo('Online payload pose safety: all modules from Mocap')
         self.online_subs = [rospy.Subscriber(
             '/beetle%d/unified_control/online_payload_status_v2' % i, Float64MultiArray,
             self.on_online_status, callback_args=i, queue_size=5) for i in (1, 3)]
@@ -770,20 +785,57 @@ class MassEstimationNode:
         self.online_timer = rospy.Timer(rospy.Duration(0.10), self.on_online_timer)
         rospy.logwarn('Online payload ENABLED: one positive point payload per controller process')
 
-    def on_safety_pose(self, msg, module_id):
-        stamp = msg.header.stamp.to_sec()
-        p, q = msg.pose.position, msg.pose.orientation
+    def invalidate_safety_pose_locked(self, module_id):
+        # Caller holds online_lock. A missing/invalid source breaks continuous
+        # readiness, invalidates any candidate and cancels an in-flight update.
+        self.pose_times.pop(module_id, None)
+        self.online_ready_since = None
+        self.last_good = -1.0
+        self.preview = None
+        self.online_samples.clear()
+        if self.online_request:
+            self.cancelled = True
+
+    def record_safety_pose(self, module_id, pose, stamp, check_gap=False):
+        p, q = pose.position, pose.orientation
         with self.online_lock:
-            if (not all(math.isfinite(v) for v in (p.x, p.y, p.z, stamp))
+            if (not all(math.isfinite(v) for v in (p.x, p.y, p.z, q.x, q.y, q.z, q.w, stamp))
                     or not 0.95 < q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w < 1.05
                     or stamp <= 0 or stamp < self.pose_times.get(module_id, 0.)):
-                self.pose_times.pop(module_id, None)
-                if self.online_request:
-                    self.cancelled = True
-                self.preview = None
-                self.online_samples.clear()
+                self.invalidate_safety_pose_locked(module_id)
                 return
+            previous = self.pose_times.get(module_id)
+            if check_gap and previous is not None and stamp - previous >= 0.20:
+                # Even if the next live sample arrives before the safety timer
+                # notices the dropout, do not carry over the stable window.
+                self.invalidate_safety_pose_locked(module_id)
             self.pose_times[module_id] = stamp
+
+    def on_safety_pose(self, msg, module_id):
+        self.record_safety_pose(module_id, msg.pose, msg.header.stamp.to_sec())
+
+    def on_sim_ground_truth(self, msg, module_id):
+        # Odometry has a source stamp (unlike ModelStates). Reject stale or
+        # future-dated messages instead of resetting their stamp on receipt.
+        stamp = msg.header.stamp.to_sec()
+        now = rospy.Time.now().to_sec()
+        if not -0.05 <= now - stamp < 0.20:
+            with self.online_lock:
+                self.invalidate_safety_pose_locked(module_id)
+            return
+        self.record_safety_pose(module_id, msg.pose.pose, stamp, check_gap=True)
+
+    def on_sim_box_pose(self, msg):
+        # ModelStates has no Header. Use receipt ROS/simulation time only for
+        # newly received live messages, never a timer or a cached pose. The
+        # existing box_geometry() TF age check still applies to estimation.
+        stamp = rospy.Time.now().to_sec()
+        if len(msg.name) != len(msg.pose) or msg.name.count('beetle2') != 1:
+            with self.online_lock:
+                self.invalidate_safety_pose_locked(2)
+            return
+        self.record_safety_pose(2, msg.pose[msg.name.index('beetle2')], stamp,
+                                check_gap=True)
 
     def on_online_status(self, msg, module_id):
         if len(msg.data) != 8 or not all(math.isfinite(v) for v in msg.data):

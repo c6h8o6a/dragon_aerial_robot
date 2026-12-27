@@ -21,7 +21,7 @@ ros = mod.rospy
 
 class TestPayload(unittest.TestCase):
     def setUp(self):
-        stub = patch.dict(sys.modules, {"std_msgs.msg": MagicMock()})
+        stub = patch.dict(sys.modules, {"std_msgs.msg": MagicMock(), "gazebo_msgs.msg": MagicMock(), "nav_msgs.msg": MagicMock()})
         stub.start()
         self.addCleanup(stub.stop)
         self.now = 100.
@@ -46,8 +46,32 @@ class TestPayload(unittest.TestCase):
         self.cmd = Obj(data=True)
         self.assertTrue(self.n.online_enabled)
 
-    def status(self, token=0, ack=0, fraction=0):
-        self.n.pose_times = dict.fromkeys((1,2,3),self.now)
+    def pose(self):
+        return Obj(position=Obj(x=0., y=0., z=.8),
+                   orientation=Obj(x=0., y=0., z=0., w=1.))
+
+    def ground_truth(self, stamp=None):
+        stamp = self.now if stamp is None else stamp
+        return Obj(header=Obj(stamp=Obj(to_sec=lambda:stamp)),
+                   pose=Obj(pose=self.pose()))
+
+    def safety_poses(self, include_box=True, missing_robot=None):
+        sim = self.params.get('/use_sim_time', False)
+        ids = (1, 3) if sim else (1, 2, 3)
+        for i in ids:
+            if (i == 2 and not include_box) or i == missing_robot:
+                continue
+            if sim:
+                self.n.on_sim_ground_truth(self.ground_truth(), i)
+            else:
+                self.n.on_safety_pose(Obj(header=Obj(stamp=ros.Time.now()),
+                                          pose=self.pose()), i)
+        if sim and include_box:
+            self.n.on_sim_box_pose(Obj(name=['ground_plane', 'beetle2'],
+                                       pose=[self.pose(), self.pose()]))
+
+    def status(self, token=0, ack=0, fraction=0, include_box=True, missing_robot=None):
+        self.safety_poses(include_box, missing_robot)
         for i in (1,3):
             done = int(fraction == 1)
             self.n.on_online_status(Obj(data=[1-done,token,ack,fraction,8+.5*fraction,
@@ -58,11 +82,10 @@ class TestPayload(unittest.TestCase):
         self.n.on_observer(Obj(header=Obj(stamp=ros.Time.now(),frame_id='assembly_cog'),wrench=self.w))
 
     def stable(self):
-        self.status()
-        self.n.on_online_timer(None)
-        for i in range(101):
-            self.now = 141+i/10
+        for i in range(511):
+            self.now = 100+i/10
             self.status()
+            self.n.on_online_timer(None)
             self.sample()
         self.assertIsNotNone(self.n.preview)
         self.n.online_pub.publish.assert_not_called()
